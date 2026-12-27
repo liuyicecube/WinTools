@@ -1,0 +1,3284 @@
+#include <windows.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <strsafe.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include "MainWindow.h"
+#include "AppPath.h"
+#include "ConfigStore.h"
+#include "DpiSupport.h"
+#include "Logger.h"
+#include "MenuStore.h"
+#include "MenuItemDialog.h"
+#include "ThemePalette.h"
+#include "SettingsWindow.h"
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
+// ---------------------------------------------------------------------------
+// 常量定义
+// ---------------------------------------------------------------------------
+
+enum {
+    BaseDpi = 96,
+    BaseTitleBarHeight = 44,
+    BasePadding = 16,
+    BaseTitleFontSize = 18,
+    BaseBodyFontSize = 15,
+    BaseCommandFontSize = 13,
+    BaseMenuPadding = 12,
+    BaseMenuRowHeight = 52,           // 一级菜单（分类）行高
+    BaseShortcutTileWidth = 80,       // 二级图标网格的最小列宽
+    BaseShortcutTileHeight = 94,      // 二级图标网格单元高度
+    BaseShortcutTileGap = 6,          // 单元格之间的水平间距
+    BaseShortcutIconSize = 40,        // 图标显示尺寸
+    BaseShortcutDeleteSize = 22,      // 图标右上角删除按钮尺寸
+    BaseShortcutNameChars = 6,        // 图标下方名称最多显示的字数
+    BaseMenuRowGap = 8,
+    BaseChildIndent = 14,             // 子项缩进
+    BaseMenuIconInset = 8,
+    BaseMenuChevronWidth = 22,
+    BaseScrollbarWidth = 8,
+    BaseScrollbarGap = 4,
+    BaseTitleAddButtonWidth = 84,
+    BaseTitleAddButtonHeight = 30,
+    BaseEdgeTriggerSize = 2,          // 屏幕边缘触发区的半宽（逻辑像素）
+    EdgeMonitorIntervalMs = 80,       // 隐藏状态下检测鼠标是否触边的间隔
+    AnimationTimerIntervalMs = 12,
+    MaxVisibleMenuRows = 128,
+    MenuIconCacheSize = 128
+};
+
+enum {
+    TimerIdAnimation = 1,
+    TimerIdHideDelay = 2,
+    TimerIdExpandAnimation = 3,
+    TimerIdEdgeMonitor = 4,
+    TimerIdLaunchStatus = 5,
+    TimerIdTooltip = 6,
+    TrayCallbackMessage = WM_APP + 1,
+    LaunchResultMessage = WM_APP + 2,
+    TrayIconId = 1,
+    MenuCommandDockLeft = 1001,
+    MenuCommandDockRight = 1002,
+    MenuCommandDockTop = 1003,
+    MenuCommandDockBottom = 1004,
+    MenuCommandToggleAutoHide = 1005,
+    MenuCommandExit = 1006,
+    MenuCommandSettings = 1007,
+    MenuCommandSetCategoryIcon = 1008,
+    MenuCommandClearCategoryIcon = 1009
+};
+
+enum {
+    HoverNone = 0,
+    HoverAddButton = 1,
+    HoverMenuItem = 2,
+    HoverDeleteButton = 3,
+    HoverAddShortcut = 4,
+    HoverScrollThumb = 5,
+    HoverScrollTrack = 6,
+    HoverPinButton = 7
+};
+
+enum {
+    MenuRowCategory = 0,
+    MenuRowShortcut = 1,
+    MenuRowAddShortcut = 2
+};
+
+
+static const wchar_t MainWindowClassName[] = L"LiuyToolsDockWindow";
+
+// ---------------------------------------------------------------------------
+// 窗体状态
+// ---------------------------------------------------------------------------
+
+typedef struct CategoryViewState {
+    BOOL Expanded;
+    double ExpandProgress;    // 0 = 折叠，1 = 完全展开
+    double ExpandFrom;
+    ULONGLONG ExpandStartTick;
+    ULONG ExpandDurationMs;
+    BOOL ExpandAnimating;
+} CategoryViewState;
+
+typedef struct MenuRowLayout {
+    int Kind;                 // MenuRowCategory / MenuRowShortcut / MenuRowAddShortcut
+    int CategoryIndex;
+    int ShortcutIndex;        // 分类行为 -1
+    RECT Rect;                // 行矩形（客户区坐标）
+    RECT ClipRect;            // 可见区域（折叠动画时子项被裁剪）
+    RECT DeleteRect;
+    RECT ChevronRect;
+} MenuRowLayout;
+
+typedef struct MenuLayout {
+    RECT AddButtonRect;
+    RECT ListRect;
+    RECT ScrollTrackRect;
+    RECT ScrollThumbRect;
+    MenuRowLayout Rows[MaxVisibleMenuRows];
+    int RowCount;
+    int MaxScroll;
+    int PageScroll;
+} MenuLayout;
+
+typedef struct ShortcutIconCacheEntry {
+    wchar_t Command[MenuPathCapacity];
+    HICON Icon;
+    ULONGLONG LastUseTick;
+} ShortcutIconCacheEntry;
+
+// 为图标缓存分配槽位：缓存满时淘汰最久未使用的项
+static ShortcutIconCacheEntry* AllocateIconCacheEntry(ShortcutIconCacheEntry* cache, int* count, ULONGLONG now)
+{
+    if (*count < MenuIconCacheSize) {
+        ShortcutIconCacheEntry* entry = &cache[(*count)++];
+        entry->LastUseTick = now;
+        return entry;
+    }
+    int oldest = 0;
+    for (int index = 1; index < MenuIconCacheSize; index++) {
+        if (cache[index].LastUseTick < cache[oldest].LastUseTick) {
+            oldest = index;
+        }
+    }
+    if (cache[oldest].Icon != NULL) {
+        DestroyIcon(cache[oldest].Icon);
+        cache[oldest].Icon = NULL;
+    }
+    cache[oldest].Command[0] = L'\0';
+    cache[oldest].LastUseTick = now;
+    return &cache[oldest];
+}
+
+
+// 后台线程启动快捷方式时的请求/结果数据
+typedef struct LaunchRequest {
+    HWND Window;
+    int CategoryIndex;
+    int ShortcutIndex;
+    INT_PTR Result;
+    wchar_t Name[MenuNameCapacity];
+    wchar_t Command[MenuPathCapacity];
+} LaunchRequest;
+
+typedef struct WindowState {
+    HINSTANCE Instance;
+    HWND Window;
+    HMONITOR DockMonitor;  // 停靠的目标显示器（隐藏后窗体在屏幕外，不能再依赖 MonitorFromWindow）
+    AppConfig Config;
+    ThemePalette Palette;
+    MenuStore Menu;
+    CategoryViewState CategoryViews[MaxMenuCategories];
+    ShortcutIconCacheEntry IconCache[MenuIconCacheSize];
+    int IconCacheCount;
+    ShortcutIconCacheEntry CategoryIconCache[MenuIconCacheSize];
+    int CategoryIconCacheCount;
+    int ContextCategoryIndex;
+    HFONT TitleFont;
+    HFONT BodyFont;
+    HFONT CommandFont;
+    UINT Dpi;
+    BOOL ShouldShow;       // 逻辑目标状态：TRUE = 完全展开，FALSE = 收起
+    BOOL IsAnimating;
+    BOOL AnimExpanding;
+    BOOL IsDragging;
+    BOOL MenuOpen;
+    BOOL ModalDialogOpen;      // 模态对话框打开期间屏蔽托盘与全局菜单操作
+    BOOL TrayAdded;
+    BOOL TrackingMouse;
+    RECT AnimFrom;
+    RECT AnimTo;
+    ULONGLONG AnimStartTick;
+    ULONG AnimDuration;
+    UINT TaskbarCreatedMessage;
+    NOTIFYICONDATAW TrayData;
+
+    int MenuScroll;
+    int HoverKind;
+    int HoverCategory;
+    int HoverShortcut;
+
+    // 快捷方式启动反馈（点击后立即提示"正在启动"，避免慢程序无响应感）
+    BOOL LaunchFeedbackActive;
+    int LaunchCategory;
+    int LaunchShortcut;
+    BOOL LaunchStatusFailed;
+    wchar_t LaunchStatusText[160];
+
+    // 标题栏按钮悬浮提示
+    BOOL TooltipVisible;
+
+    // 双击一级菜单名称重命名
+    int LastCategoryClick;
+
+    // 垂直滚动条拖动
+    BOOL ScrollDragging;
+    int ScrollDragStartY;
+    int ScrollDragStartScroll;
+} WindowState;
+
+static WindowState* MainWindowState;
+// 移除菜单图标缓存中的指定路径（图标被修改/清除后调用，使其立即生效）
+static void RemoveCategoryIconCacheEntry(WindowState* state, const wchar_t* iconPath)
+{
+    if (state == NULL || iconPath == NULL || iconPath[0] == L'\0') {
+        return;
+    }
+    for (int index = 0; index < state->CategoryIconCacheCount; index++) {
+        if (wcscmp(state->CategoryIconCache[index].Command, iconPath) == 0) {
+            if (state->CategoryIconCache[index].Icon != NULL) {
+                DestroyIcon(state->CategoryIconCache[index].Icon);
+            }
+            for (int current = index; current < state->CategoryIconCacheCount - 1; current++) {
+                state->CategoryIconCache[current] = state->CategoryIconCache[current + 1];
+            }
+            state->CategoryIconCacheCount--;
+            ZeroMemory(&state->CategoryIconCache[state->CategoryIconCacheCount], sizeof(ShortcutIconCacheEntry));
+            index--;
+        }
+    }
+}
+static HHOOK MouseWheelHook;
+static LRESULT CALLBACK MouseWheelHookProc(int code, WPARAM wParam, LPARAM lParam);
+
+static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+static void ClampMenuScroll(WindowState* state);
+static void ToggleAutoHide(WindowState* state);
+
+// ---------------------------------------------------------------------------
+// 基础辅助函数
+// ---------------------------------------------------------------------------
+
+static int ScaleValue(const WindowState* state, int logical)
+{
+    return MulDiv(logical, (int)state->Dpi, BaseDpi);
+}
+
+static double EaseOutCubic(double progress)
+{
+    double remaining = 1.0 - progress;
+    return 1.0 - remaining * remaining * remaining;
+}
+
+static const wchar_t* GetEdgeDisplayName(DockEdge edge)
+{
+    switch (edge) {
+    case DockEdgeLeft:
+        return L"左侧边缘";
+    case DockEdgeTop:
+        return L"顶部边缘";
+    case DockEdgeBottom:
+        return L"底部边缘";
+    case DockEdgeRight:
+    default:
+        return L"右侧边缘";
+    }
+}
+
+static int GetScaledPanelSize(const WindowState* state)
+{
+    return ScaleValue(state, state->Config.PanelSize);
+}
+
+static RECT GetTitlePinButtonRect(const WindowState* state)
+{
+    RECT client;
+    GetClientRect(state->Window, &client);
+    int width = client.right - client.left;
+    int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+    int buttonHeight = ScaleValue(state, BaseTitleAddButtonHeight);
+    int marginRight = ScaleValue(state, 10);
+    RECT rect;
+    rect.right = width - marginRight;
+    rect.left = rect.right - buttonHeight;
+    rect.top = (titleHeight - buttonHeight) / 2;
+    rect.bottom = rect.top + buttonHeight;
+    return rect;
+}
+
+static RECT GetTitleAddButtonRect(const WindowState* state)
+{
+    RECT client;
+    GetClientRect(state->Window, &client);
+    int width = client.right - client.left;
+    int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+    int buttonWidth = ScaleValue(state, BaseTitleAddButtonWidth);
+    int buttonHeight = ScaleValue(state, BaseTitleAddButtonHeight);
+    int pinGap = ScaleValue(state, 6);
+    RECT pinRect = GetTitlePinButtonRect(state);
+    RECT rect;
+    rect.right = pinRect.left - pinGap;
+    rect.left = rect.right - buttonWidth;
+    rect.top = (titleHeight - buttonHeight) / 2;
+    rect.bottom = rect.top + buttonHeight;
+    (void)width;
+    return rect;
+}
+
+static HMONITOR GetTargetMonitor(const WindowState* state)
+{
+    if (state->DockMonitor != NULL) {
+        return state->DockMonitor;
+    }
+    if (state->Window != NULL) {
+        return MonitorFromWindow(state->Window, MONITOR_DEFAULTTONEAREST);
+    }
+    POINT origin = { 0, 0 };
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+static RECT GetTargetWorkArea(const WindowState* state)
+{
+    RECT workArea = { 0 };
+    HMONITOR monitor = GetTargetMonitor(state);
+    MONITORINFO info = { 0 };
+    info.cbSize = sizeof(info);
+    if (monitor != NULL && GetMonitorInfoW(monitor, &info)) {
+        workArea = info.rcWork;
+    }
+    return workArea;
+}
+
+static RECT GetTargetMonitorRect(const WindowState* state)
+{
+    RECT monitorRect = { 0 };
+    HMONITOR monitor = GetTargetMonitor(state);
+    MONITORINFO info = { 0 };
+    info.cbSize = sizeof(info);
+    if (monitor != NULL && GetMonitorInfoW(monitor, &info)) {
+        monitorRect = info.rcMonitor;
+    }
+    return monitorRect;
+}
+
+// 计算窗体在屏幕上的目标矩形：
+//   expanded = TRUE  停靠在工作区边缘完全展开
+//   expanded = FALSE 完全移出显示器外（不留任何可见边）
+static RECT ComputePanelRect(const WindowState* state, BOOL expanded)
+{
+    RECT work = GetTargetWorkArea(state);
+    RECT monitor = GetTargetMonitorRect(state);
+    int thickness = GetScaledPanelSize(state);
+    RECT rect = { 0, 0, 0, 0 };
+
+    if (expanded) {
+        switch (state->Config.Edge) {
+        case DockEdgeLeft:
+            rect.left = work.left;
+            rect.top = work.top;
+            rect.right = rect.left + thickness;
+            rect.bottom = work.bottom;
+            break;
+        case DockEdgeTop:
+            rect.left = work.left;
+            rect.top = work.top;
+            rect.right = work.right;
+            rect.bottom = rect.top + thickness;
+            break;
+        case DockEdgeBottom:
+            rect.left = work.left;
+            rect.top = work.bottom - thickness;
+            rect.right = work.right;
+            rect.bottom = work.bottom;
+            break;
+        case DockEdgeRight:
+        default:
+            rect.left = work.right - thickness;
+            rect.top = work.top;
+            rect.right = work.right;
+            rect.bottom = work.bottom;
+            break;
+        }
+        return rect;
+    }
+
+    // 收起状态：整个窗体移到显示器外
+    switch (state->Config.Edge) {
+    case DockEdgeLeft:
+        rect.left = monitor.left - thickness;
+        rect.top = work.top;
+        rect.right = monitor.left;
+        rect.bottom = work.bottom;
+        break;
+    case DockEdgeTop:
+        rect.left = work.left;
+        rect.top = monitor.top - thickness;
+        rect.right = work.right;
+        rect.bottom = monitor.top;
+        break;
+    case DockEdgeBottom:
+        rect.left = work.left;
+        rect.top = monitor.bottom;
+        rect.right = work.right;
+        rect.bottom = monitor.bottom + thickness;
+        break;
+    case DockEdgeRight:
+    default:
+        rect.left = monitor.right;
+        rect.top = work.top;
+        rect.right = monitor.right + thickness;
+        rect.bottom = work.bottom;
+        break;
+    }
+    return rect;
+}
+
+static void SetWindowRect(HWND window, const RECT* rect)
+{
+    SetWindowPos(window, NULL, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static BOOL IsCursorInsideWindow(HWND window)
+{
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) {
+        return FALSE;
+    }
+    RECT rect;
+    if (!GetWindowRect(window, &rect)) {
+        return FALSE;
+    }
+    return PtInRect(&rect, cursor);
+}
+
+static void SaveWindowConfig(const WindowState* state)
+{
+    wchar_t path[MAX_PATH];
+    if (!AppPathGetConfigFile(path, ARRAYSIZE(path))) {
+        return;
+    }
+    if (ConfigSave(&state->Config, path)) {
+        LoggerInfo(L"配置已保存：%ls", path);
+    } else {
+        LoggerError(L"配置保存失败：%ls", path);
+    }
+}
+
+static void SaveMenuConfig(const WindowState* state)
+{
+    wchar_t path[MAX_PATH];
+    if (!AppPathGetMenuFile(path, ARRAYSIZE(path))) {
+        return;
+    }
+    if (MenuStoreSave(&state->Menu, path)) {
+        LoggerInfo(L"抽屉菜单已保存：%ls（菜单 %d 个）", path, state->Menu.CategoryCount);
+    } else {
+        LoggerError(L"抽屉菜单保存失败：%ls", path);
+    }
+}
+
+static void CreateWindowFonts(WindowState* state)
+{
+    if (state->TitleFont != NULL) {
+        DeleteObject(state->TitleFont);
+        state->TitleFont = NULL;
+    }
+    if (state->BodyFont != NULL) {
+        DeleteObject(state->BodyFont);
+        state->BodyFont = NULL;
+    }
+    if (state->CommandFont != NULL) {
+        DeleteObject(state->CommandFont);
+        state->CommandFont = NULL;
+    }
+    const wchar_t* fontName = L"Microsoft YaHei UI";
+    state->TitleFont = CreateFontW(-ScaleValue(state, BaseTitleFontSize), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, fontName);
+    state->BodyFont = CreateFontW(-ScaleValue(state, BaseBodyFontSize), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, fontName);
+    state->CommandFont = CreateFontW(-ScaleValue(state, BaseCommandFontSize), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, fontName);
+    if (state->TitleFont == NULL) {
+        state->TitleFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    }
+    if (state->BodyFont == NULL) {
+        state->BodyFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    }
+    if (state->CommandFont == NULL) {
+        state->CommandFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    }
+}
+
+static COLORREF MixColor(COLORREF from, COLORREF to, double ratio)
+{
+    return ThemeMixColor(from, to, ratio);
+}
+
+// 根据配置中的界面风格 / 强调色计算调色板
+static void UpdateThemePalette(WindowState* state)
+{
+    ThemePaletteBuild(&state->Config, &state->Palette);
+}
+
+static void FillColorRect(HDC dc, int left, int top, int right, int bottom, COLORREF color)
+{
+    if (right <= left || bottom <= top) {
+        return;
+    }
+    RECT rect = { left, top, right, bottom };
+    HBRUSH brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+// 垂直渐变（分段填充，避免逐像素绘制）
+static void PaintVerticalGradient(HDC dc, int left, int top, int right, int bottom, COLORREF topColor, COLORREF bottomColor)
+{
+    if (right <= left || bottom <= top) {
+        return;
+    }
+    if (topColor == bottomColor) {
+        FillColorRect(dc, left, top, right, bottom, topColor);
+        return;
+    }
+    int height = bottom - top;
+    int bands = height < 96 ? height : 96;
+    if (bands < 1) {
+        bands = 1;
+    }
+    for (int index = 0; index < bands; index++) {
+        int bandTop = top + height * index / bands;
+        int bandBottom = top + height * (index + 1) / bands;
+        double ratio = (double)(index + 0.5) / (double)bands;
+        FillColorRect(dc, left, bandTop, right, bandBottom, MixColor(topColor, bottomColor, ratio));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 鼠标跟踪与自动收起
+// ---------------------------------------------------------------------------
+
+static void StartTrackingMouse(WindowState* state)
+{
+    if (state->TrackingMouse || state->Window == NULL) {
+        return;
+    }
+    TRACKMOUSEEVENT track = { 0 };
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_LEAVE;
+    track.hwndTrack = state->Window;
+    if (TrackMouseEvent(&track)) {
+        state->TrackingMouse = TRUE;
+    }
+}
+
+static void ScheduleHideIfNeeded(WindowState* state)
+{
+    if (!state->ShouldShow || !state->Config.AutoHide || state->IsDragging || state->MenuOpen) {
+        return;
+    }
+    if (IsCursorInsideWindow(state->Window)) {
+        StartTrackingMouse(state);
+        return;
+    }
+    UINT delay = state->Config.HideDelayMs > 0 ? (UINT)state->Config.HideDelayMs : 1;
+    SetTimer(state->Window, TimerIdHideDelay, delay, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// 窗体滑入 / 滑出与动画（主窗口本身就是从屏幕边缘滑出的抽屉）
+// ---------------------------------------------------------------------------
+
+static int InterpolateValue(int from, int to, double eased)
+{
+    double value = (double)from + ((double)to - (double)from) * eased;
+    return (int)(value >= 0 ? value + 0.5 : value - 0.5);
+}
+
+static void OnAnimationTimer(WindowState* state)
+{
+    if (!state->IsAnimating || state->Window == NULL) {
+        if (state->Window != NULL) {
+            KillTimer(state->Window, TimerIdAnimation);
+        }
+        state->IsAnimating = FALSE;
+        return;
+    }
+
+    ULONGLONG elapsed = GetTickCount64() - state->AnimStartTick;
+    double progress = state->AnimDuration > 0 ? (double)elapsed / (double)state->AnimDuration : 1.0;
+    if (progress > 1.0) {
+        progress = 1.0;
+    }
+    double eased = EaseOutCubic(progress);
+
+    RECT rect;
+    rect.left = InterpolateValue(state->AnimFrom.left, state->AnimTo.left, eased);
+    rect.top = InterpolateValue(state->AnimFrom.top, state->AnimTo.top, eased);
+    rect.right = InterpolateValue(state->AnimFrom.right, state->AnimTo.right, eased);
+    rect.bottom = InterpolateValue(state->AnimFrom.bottom, state->AnimTo.bottom, eased);
+    SetWindowRect(state->Window, &rect);
+
+    if (progress >= 1.0) {
+        SetWindowRect(state->Window, &state->AnimTo);
+        state->IsAnimating = FALSE;
+        KillTimer(state->Window, TimerIdAnimation);
+        InvalidateRect(state->Window, NULL, TRUE);
+        if (state->AnimExpanding) {
+            ScheduleHideIfNeeded(state);
+        } else {
+            // 完全滑出屏幕后彻底隐藏窗口，并开始监测鼠标是否碰到屏幕边缘
+            ShowWindow(state->Window, SW_HIDE);
+            SetTimer(state->Window, TimerIdEdgeMonitor, EdgeMonitorIntervalMs, NULL);
+        }
+    }
+}
+
+static void ApplyVisibility(WindowState* state, BOOL expand, BOOL animate)
+{
+    if (state->Window == NULL) {
+        return;
+    }
+
+    KillTimer(state->Window, TimerIdHideDelay);
+    if (!expand) {
+        // 收起时记住当前菜单状态（展开的菜单、滚动位置），只清理悬停与进行中的折叠动画
+        state->HoverKind = HoverNone;
+        state->HoverCategory = -1;
+        state->HoverShortcut = -1;
+        if (state->Window != NULL) {
+            KillTimer(state->Window, TimerIdTooltip);
+        }
+        state->TooltipVisible = FALSE;
+        KillTimer(state->Window, TimerIdExpandAnimation);
+        for (int index = 0; index < state->Menu.CategoryCount; index++) {
+            CategoryViewState* view = &state->CategoryViews[index];
+            if (view->ExpandAnimating) {
+                view->ExpandAnimating = FALSE;
+                view->ExpandProgress = view->Expanded ? 1.0 : 0.0;
+            }
+        }
+        ClampMenuScroll(state);
+        if (state->ScrollDragging) {
+            state->ScrollDragging = FALSE;
+            if (GetCapture() == state->Window) {
+                ReleaseCapture();
+            }
+        }
+    } else {
+        KillTimer(state->Window, TimerIdEdgeMonitor);
+        ShowWindow(state->Window, SW_SHOWNOACTIVATE);
+    }
+
+    RECT target = ComputePanelRect(state, expand);
+    RECT current;
+    GetWindowRect(state->Window, &current);
+    state->ShouldShow = expand;
+    if (expand) {
+        StartTrackingMouse(state);
+    }
+
+    if (animate && state->Config.AnimationMs > 0 && !EqualRect(&current, &target)) {
+        state->AnimFrom = current;
+        state->AnimTo = target;
+        state->AnimExpanding = expand;
+        state->AnimDuration = (ULONG)state->Config.AnimationMs;
+        state->AnimStartTick = GetTickCount64();
+        state->IsAnimating = TRUE;
+        SetTimer(state->Window, TimerIdAnimation, AnimationTimerIntervalMs, NULL);
+    } else {
+        KillTimer(state->Window, TimerIdAnimation);
+        state->IsAnimating = FALSE;
+        SetWindowRect(state->Window, &target);
+        if (!expand) {
+            ShowWindow(state->Window, SW_HIDE);
+            SetTimer(state->Window, TimerIdEdgeMonitor, EdgeMonitorIntervalMs, NULL);
+        }
+    }
+
+    InvalidateRect(state->Window, NULL, TRUE);
+    LoggerInfo(L"窗体%ls（停靠=%ls，自动隐藏=%ls，动画=%ls）",
+        expand ? L"滑出" : L"滑入",
+        GetEdgeDisplayName(state->Config.Edge),
+        state->Config.AutoHide ? L"开启" : L"关闭",
+        state->IsAnimating ? L"进行中" : L"无");
+
+    if (expand) {
+        ScheduleHideIfNeeded(state);
+    }
+}
+
+// 隐藏状态下轮询鼠标位置：鼠标碰到停靠边缘的触发区时滑出窗体
+static void OnEdgeMonitorTimer(WindowState* state)
+{
+    if (state->Window == NULL || state->ShouldShow || state->IsAnimating || state->IsDragging || state->MenuOpen) {
+        return;
+    }
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) {
+        return;
+    }
+    RECT work = GetTargetWorkArea(state);
+    int threshold = ScaleValue(state, BaseEdgeTriggerSize);
+    if (threshold < 1) {
+        threshold = 1;
+    }
+
+    BOOL inHotZone = FALSE;
+    switch (state->Config.Edge) {
+    case DockEdgeLeft:
+        inHotZone = cursor.x >= work.left - threshold && cursor.x <= work.left + threshold &&
+            cursor.y >= work.top && cursor.y < work.bottom;
+        break;
+    case DockEdgeTop:
+        inHotZone = cursor.y >= work.top - threshold && cursor.y <= work.top + threshold &&
+            cursor.x >= work.left && cursor.x < work.right;
+        break;
+    case DockEdgeBottom:
+        inHotZone = cursor.y >= work.bottom - threshold && cursor.y <= work.bottom + threshold &&
+            cursor.x >= work.left && cursor.x < work.right;
+        break;
+    case DockEdgeRight:
+    default:
+        inHotZone = cursor.x >= work.right - threshold && cursor.x <= work.right + threshold &&
+            cursor.y >= work.top && cursor.y < work.bottom;
+        break;
+    }
+
+    if (inHotZone) {
+        KillTimer(state->Window, TimerIdEdgeMonitor);
+        LoggerInfo(L"鼠标碰到%ls，窗体滑出", GetEdgeDisplayName(state->Config.Edge));
+        ApplyVisibility(state, TRUE, TRUE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 折叠菜单布局（分类 + 内嵌快捷方式，一次遍历得到所有可见行）
+// ---------------------------------------------------------------------------
+
+static BOOL IsAnyCategoryAnimating(const WindowState* state)
+{
+    for (int index = 0; index < state->Menu.CategoryCount; index++) {
+        if (state->CategoryViews[index].ExpandAnimating) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void AppendVisibleRow(MenuLayout* layout, const MenuRowLayout* row)
+{
+    if (layout->RowCount >= MaxVisibleMenuRows) {
+        return;
+    }
+    RECT visible;
+    if (!IntersectRect(&visible, &row->Rect, &row->ClipRect)) {
+        return;
+    }
+    if (visible.bottom <= layout->ListRect.top || visible.top >= layout->ListRect.bottom) {
+        return;
+    }
+    layout->Rows[layout->RowCount++] = *row;
+}
+
+static void ComputeMenuLayout(const WindowState* state, MenuLayout* layout)
+{
+    ZeroMemory(layout, sizeof(*layout));
+
+    RECT client;
+    GetClientRect(state->Window, &client);
+    int width = client.right - client.left;
+    int height = client.bottom - client.top;
+    int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+    int padding = ScaleValue(state, BaseMenuPadding);
+    int categoryHeight = ScaleValue(state, BaseMenuRowHeight);
+    int tileWidthMin = ScaleValue(state, BaseShortcutTileWidth);
+    int tileHeight = ScaleValue(state, BaseShortcutTileHeight);
+    int tileGap = ScaleValue(state, BaseShortcutTileGap);
+    int deleteSize = ScaleValue(state, BaseShortcutDeleteSize);
+    int rowGap = ScaleValue(state, BaseMenuRowGap);
+    int indent = ScaleValue(state, BaseChildIndent);
+    int chevronWidth = ScaleValue(state, BaseMenuChevronWidth);
+    int scrollbarWidth = ScaleValue(state, BaseScrollbarWidth);
+    int scrollbarGap = ScaleValue(state, BaseScrollbarGap);
+
+    layout->AddButtonRect = GetTitleAddButtonRect(state);
+    layout->ListRect.left = padding;
+    layout->ListRect.top = titleHeight + padding;
+    // 右侧预留垂直滚动条的位置
+    layout->ListRect.right = width - padding - scrollbarWidth - scrollbarGap;
+    if (layout->ListRect.right < layout->ListRect.left) {
+        layout->ListRect.right = layout->ListRect.left;
+    }
+    layout->ListRect.bottom = height - padding;
+    if (layout->ListRect.bottom < layout->ListRect.top) {
+        layout->ListRect.bottom = layout->ListRect.top;
+    }
+
+    int listHeight = layout->ListRect.bottom - layout->ListRect.top;
+    int offsetY = layout->ListRect.top - state->MenuScroll;
+    int contentY = 0;
+
+    for (int categoryIndex = 0; categoryIndex < state->Menu.CategoryCount; categoryIndex++) {
+        const MenuCategory* category = &state->Menu.Categories[categoryIndex];
+        const CategoryViewState* view = &state->CategoryViews[categoryIndex];
+        double progress = view->ExpandProgress;
+        if (progress < 0.0) {
+            progress = 0.0;
+        }
+        if (progress > 1.0) {
+            progress = 1.0;
+        }
+
+        // 一级行：分类
+        MenuRowLayout categoryRow;
+        ZeroMemory(&categoryRow, sizeof(categoryRow));
+        categoryRow.Kind = MenuRowCategory;
+        categoryRow.CategoryIndex = categoryIndex;
+        categoryRow.ShortcutIndex = -1;
+        categoryRow.Rect.left = layout->ListRect.left;
+        categoryRow.Rect.top = offsetY + contentY;
+        categoryRow.Rect.right = layout->ListRect.right;
+        categoryRow.Rect.bottom = categoryRow.Rect.top + categoryHeight;
+        categoryRow.ClipRect = layout->ListRect;
+        categoryRow.DeleteRect.right = categoryRow.Rect.right - chevronWidth;
+        categoryRow.DeleteRect.left = categoryRow.DeleteRect.right - categoryHeight;
+        categoryRow.DeleteRect.top = categoryRow.Rect.top;
+        categoryRow.DeleteRect.bottom = categoryRow.Rect.bottom;
+        categoryRow.ChevronRect.left = categoryRow.DeleteRect.right;
+        categoryRow.ChevronRect.top = categoryRow.Rect.top;
+        categoryRow.ChevronRect.right = categoryRow.Rect.right;
+        categoryRow.ChevronRect.bottom = categoryRow.Rect.bottom;
+        AppendVisibleRow(layout, &categoryRow);
+        contentY += categoryHeight + rowGap;
+
+        // 二级子项：图标网格（快捷方式图标 + 末尾“＋ 添加快捷方式”图标）
+        int blockTop = contentY;
+        int areaLeft = layout->ListRect.left + indent;
+        int areaWidth = layout->ListRect.right - areaLeft;
+        int columns = tileWidthMin > 0 ? areaWidth / tileWidthMin : 1;
+        if (columns < 1) {
+            columns = 1;
+        }
+        int cellWidth = areaWidth > 0 ? areaWidth / columns : 0;
+        int tileCount = category->ShortcutCount + 1;
+        int gridRows = (tileCount + columns - 1) / columns;
+        int blockFullHeight = gridRows * (tileHeight + rowGap);
+        if (progress > 0.0) {
+            int blockVisibleHeight = (int)(blockFullHeight * progress + 0.5);
+            RECT blockClip = layout->ListRect;
+            int blockDeviceTop = offsetY + blockTop;
+            if (blockClip.top < blockDeviceTop) {
+                blockClip.top = blockDeviceTop;
+            }
+            if (blockClip.bottom > blockDeviceTop + blockVisibleHeight) {
+                blockClip.bottom = blockDeviceTop + blockVisibleHeight;
+            }
+            if (blockClip.bottom < blockClip.top) {
+                blockClip.bottom = blockClip.top;
+            }
+
+            for (int tileIndex = 0; tileIndex < tileCount; tileIndex++) {
+                int rowIndex = tileIndex / columns;
+                int columnIndex = tileIndex % columns;
+
+                MenuRowLayout tileRow;
+                ZeroMemory(&tileRow, sizeof(tileRow));
+                tileRow.CategoryIndex = categoryIndex;
+                tileRow.ClipRect = blockClip;
+                tileRow.Rect.left = areaLeft + columnIndex * cellWidth;
+                tileRow.Rect.top = offsetY + blockTop + rowIndex * (tileHeight + rowGap);
+                tileRow.Rect.right = tileRow.Rect.left + cellWidth - tileGap;
+                if (tileRow.Rect.right < tileRow.Rect.left) {
+                    tileRow.Rect.right = tileRow.Rect.left;
+                }
+                tileRow.Rect.bottom = tileRow.Rect.top + tileHeight;
+
+                if (tileIndex < category->ShortcutCount) {
+                    tileRow.Kind = MenuRowShortcut;
+                    tileRow.ShortcutIndex = tileIndex;
+                    tileRow.DeleteRect.right = tileRow.Rect.right - ScaleValue(state, 2);
+                    tileRow.DeleteRect.left = tileRow.DeleteRect.right - deleteSize;
+                    tileRow.DeleteRect.top = tileRow.Rect.top + ScaleValue(state, 2);
+                    tileRow.DeleteRect.bottom = tileRow.DeleteRect.top + deleteSize;
+                } else {
+                    tileRow.Kind = MenuRowAddShortcut;
+                    tileRow.ShortcutIndex = -1;
+                }
+                AppendVisibleRow(layout, &tileRow);
+            }
+        }
+
+        contentY += (int)(blockFullHeight * progress + 0.5);
+    }
+
+    int contentHeight = state->Menu.CategoryCount > 0 ? contentY - rowGap : 0;
+    if (contentHeight < 0) {
+        contentHeight = 0;
+    }
+    layout->MaxScroll = contentHeight > listHeight ? contentHeight - listHeight : 0;
+
+    int pageScroll = listHeight - categoryHeight;
+    if (pageScroll < categoryHeight + rowGap) {
+        pageScroll = categoryHeight + rowGap;
+    }
+    layout->PageScroll = pageScroll;
+
+    // 垂直滚动条：仅在内容超出可视区域时显示
+    if (layout->MaxScroll > 0) {
+        layout->ScrollTrackRect.left = width - padding - scrollbarWidth;
+        layout->ScrollTrackRect.top = layout->ListRect.top;
+        layout->ScrollTrackRect.right = width - padding;
+        layout->ScrollTrackRect.bottom = layout->ListRect.bottom;
+
+        int trackHeight = layout->ScrollTrackRect.bottom - layout->ScrollTrackRect.top;
+        int thumbHeight = trackHeight > 0 ? trackHeight * trackHeight / (trackHeight + layout->MaxScroll) : 0;
+        int minThumbHeight = ScaleValue(state, 24);
+        if (thumbHeight < minThumbHeight) {
+            thumbHeight = minThumbHeight;
+        }
+        if (thumbHeight > trackHeight) {
+            thumbHeight = trackHeight;
+        }
+        int clampedScroll = state->MenuScroll;
+        if (clampedScroll < 0) {
+            clampedScroll = 0;
+        }
+        if (clampedScroll > layout->MaxScroll) {
+            clampedScroll = layout->MaxScroll;
+        }
+        int thumbTop = layout->ScrollTrackRect.top;
+        if (trackHeight > thumbHeight) {
+            thumbTop += (trackHeight - thumbHeight) * clampedScroll / layout->MaxScroll;
+        }
+        layout->ScrollThumbRect.left = layout->ScrollTrackRect.left;
+        layout->ScrollThumbRect.top = thumbTop;
+        layout->ScrollThumbRect.right = layout->ScrollTrackRect.right;
+        layout->ScrollThumbRect.bottom = thumbTop + thumbHeight;
+    }
+}
+
+static void ClampMenuScroll(WindowState* state)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    if (state->MenuScroll < 0) {
+        state->MenuScroll = 0;
+    }
+    if (state->MenuScroll > layout.MaxScroll) {
+        state->MenuScroll = layout.MaxScroll;
+    }
+}
+
+// 垂直滚动：delta > 0 向下滚动，delta < 0 向上滚动
+static void ScrollMenuBy(WindowState* state, int delta)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    if (layout.MaxScroll <= 0) {
+        state->MenuScroll = 0;
+        return;
+    }
+    int newScroll = state->MenuScroll + delta;
+    if (newScroll < 0) {
+        newScroll = 0;
+    }
+    if (newScroll > layout.MaxScroll) {
+        newScroll = layout.MaxScroll;
+    }
+    if (newScroll != state->MenuScroll) {
+        state->MenuScroll = newScroll;
+        state->HoverKind = HoverNone;
+        state->HoverCategory = -1;
+        state->HoverShortcut = -1;
+        InvalidateRect(state->Window, NULL, FALSE);
+    }
+}
+
+// 低层鼠标滚轮钩子：悬停展开但窗体未获得焦点时，滚轮仍可滚动菜单
+static LRESULT CALLBACK MouseWheelHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && wParam == WM_MOUSEWHEEL) {
+        WindowState* state = MainWindowState;
+        if (state != NULL && state->Window != NULL && state->ShouldShow && !state->ModalDialogOpen &&
+            !state->ScrollDragging && IsWindowVisible(state->Window) &&
+            GetForegroundWindow() != state->Window) {
+            const MSLLHOOKSTRUCT* info = (const MSLLHOOKSTRUCT*)lParam;
+            RECT rect;
+            if (info != NULL && GetWindowRect(state->Window, &rect) && PtInRect(&rect, info->pt)) {
+                int delta = (int)(short)HIWORD(info->mouseData);
+                int lines = delta / WHEEL_DELTA;
+                if (lines == 0) {
+                    lines = delta > 0 ? 1 : -1;
+                }
+                int step = ScaleValue(state, BaseMenuRowHeight) + ScaleValue(state, BaseMenuRowGap);
+                ScrollMenuBy(state, -lines * step);
+                return 1; // 已处理，阻止滚轮传给前台其它窗口
+            }
+        }
+    }
+    return CallNextHookEx(MouseWheelHook, code, wParam, lParam);
+}
+
+static void BeginScrollDrag(WindowState* state, int cursorY)
+{
+    state->ScrollDragging = TRUE;
+    state->ScrollDragStartY = cursorY;
+    state->ScrollDragStartScroll = state->MenuScroll;
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    SetCapture(state->Window);
+    InvalidateRect(state->Window, NULL, FALSE);
+}
+
+static void UpdateScrollDrag(WindowState* state, int cursorY)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    if (layout.MaxScroll <= 0) {
+        return;
+    }
+    int trackHeight = layout.ScrollTrackRect.bottom - layout.ScrollTrackRect.top;
+    int thumbHeight = layout.ScrollThumbRect.bottom - layout.ScrollThumbRect.top;
+    int travel = trackHeight - thumbHeight;
+    if (travel <= 0) {
+        return;
+    }
+    int deltaY = cursorY - state->ScrollDragStartY;
+    int newScroll = state->ScrollDragStartScroll + deltaY * layout.MaxScroll / travel;
+    if (newScroll < 0) {
+        newScroll = 0;
+    }
+    if (newScroll > layout.MaxScroll) {
+        newScroll = layout.MaxScroll;
+    }
+    if (newScroll != state->MenuScroll) {
+        state->MenuScroll = newScroll;
+        InvalidateRect(state->Window, NULL, FALSE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 折叠 / 展开动画
+// ---------------------------------------------------------------------------
+
+static void OnExpandTimer(WindowState* state)
+{
+    if (state->Window == NULL) {
+        return;
+    }
+    BOOL anyAnimating = FALSE;
+    for (int index = 0; index < state->Menu.CategoryCount; index++) {
+        CategoryViewState* view = &state->CategoryViews[index];
+        if (!view->ExpandAnimating) {
+            continue;
+        }
+        ULONGLONG elapsed = GetTickCount64() - view->ExpandStartTick;
+        double progress = view->ExpandDurationMs > 0 ? (double)elapsed / (double)view->ExpandDurationMs : 1.0;
+        if (progress > 1.0) {
+            progress = 1.0;
+        }
+        double eased = EaseOutCubic(progress);
+        double target = view->Expanded ? 1.0 : 0.0;
+        view->ExpandProgress = view->ExpandFrom + (target - view->ExpandFrom) * eased;
+        if (progress >= 1.0) {
+            view->ExpandProgress = target;
+            view->ExpandAnimating = FALSE;
+        } else {
+            anyAnimating = TRUE;
+        }
+    }
+    if (!anyAnimating) {
+        KillTimer(state->Window, TimerIdExpandAnimation);
+    }
+    ClampMenuScroll(state);
+    InvalidateRect(state->Window, NULL, FALSE);
+}
+
+static void ToggleCategoryExpand(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    CategoryViewState* view = &state->CategoryViews[categoryIndex];
+    ULONGLONG now = GetTickCount64();
+    ULONG duration = (ULONG)state->Config.AnimationMs;
+    BOOL willExpand = !view->Expanded;
+
+    // 一次只展开一个：展开当前菜单前先折叠其他已展开的菜单
+    if (willExpand) {
+        for (int index = 0; index < state->Menu.CategoryCount; index++) {
+            if (index == categoryIndex) {
+                continue;
+            }
+            CategoryViewState* other = &state->CategoryViews[index];
+            if (!other->Expanded && other->ExpandProgress <= 0.0) {
+                continue;
+            }
+            other->Expanded = FALSE;
+            other->ExpandFrom = other->ExpandProgress;
+            other->ExpandStartTick = now;
+            other->ExpandDurationMs = duration;
+            if (duration == 0) {
+                other->ExpandAnimating = FALSE;
+                other->ExpandProgress = 0.0;
+            } else if (other->ExpandProgress > 0.0) {
+                other->ExpandAnimating = TRUE;
+            } else {
+                other->ExpandAnimating = FALSE;
+            }
+        }
+    }
+
+    view->Expanded = willExpand;
+    view->ExpandFrom = view->ExpandProgress;
+    view->ExpandStartTick = now;
+    view->ExpandDurationMs = duration;
+
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+
+    if (duration == 0) {
+        view->ExpandAnimating = FALSE;
+        view->ExpandProgress = view->Expanded ? 1.0 : 0.0;
+    } else {
+        view->ExpandAnimating = TRUE;
+    }
+
+    if (IsAnyCategoryAnimating(state)) {
+        SetTimer(state->Window, TimerIdExpandAnimation, AnimationTimerIntervalMs, NULL);
+        InvalidateRect(state->Window, NULL, FALSE);
+    } else {
+        KillTimer(state->Window, TimerIdExpandAnimation);
+        ClampMenuScroll(state);
+        InvalidateRect(state->Window, NULL, TRUE);
+    }
+
+    LoggerInfo(L"菜单“%ls”%ls", state->Menu.Categories[categoryIndex].Name, view->Expanded ? L"展开" : L"折叠");
+}
+
+// 双击重命名时静默还原第一次单击产生的展开/折叠（无动画、无日志）
+static void RevertLastCategoryToggle(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    CategoryViewState* view = &state->CategoryViews[categoryIndex];
+    view->Expanded = !view->Expanded;
+    view->ExpandAnimating = FALSE;
+    view->ExpandProgress = view->Expanded ? 1.0 : 0.0;
+    if (!IsAnyCategoryAnimating(state)) {
+        KillTimer(state->Window, TimerIdExpandAnimation);
+    }
+    ClampMenuScroll(state);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+// ---------------------------------------------------------------------------
+// 悬停与点击
+// ---------------------------------------------------------------------------
+
+static BOOL UpdateHoverState(WindowState* state, POINT point)
+{
+    int newKind = HoverNone;
+    int newCategory = -1;
+    int newShortcut = -1;
+
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+
+    RECT pinButton = GetTitlePinButtonRect(state);
+    if (PtInRect(&layout.AddButtonRect, point)) {
+        newKind = HoverAddButton;
+    } else if (PtInRect(&pinButton, point)) {
+        newKind = HoverPinButton;
+    } else if (layout.MaxScroll > 0 && PtInRect(&layout.ScrollThumbRect, point)) {
+        newKind = HoverScrollThumb;
+    } else if (layout.MaxScroll > 0 && PtInRect(&layout.ScrollTrackRect, point)) {
+        newKind = HoverScrollTrack;
+    } else if (!IsAnyCategoryAnimating(state)) {
+        for (int index = 0; index < layout.RowCount; index++) {
+            const MenuRowLayout* row = &layout.Rows[index];
+            if (!PtInRect(&row->Rect, point) || !PtInRect(&row->ClipRect, point)) {
+                continue;
+            }
+            if (row->Kind == MenuRowAddShortcut) {
+                newKind = HoverAddShortcut;
+                newCategory = row->CategoryIndex;
+            } else if (PtInRect(&row->DeleteRect, point)) {
+                newKind = HoverDeleteButton;
+                newCategory = row->CategoryIndex;
+                newShortcut = row->ShortcutIndex;
+            } else {
+                newKind = HoverMenuItem;
+                newCategory = row->CategoryIndex;
+                newShortcut = row->ShortcutIndex;
+            }
+            break;
+        }
+    }
+
+    if (newKind != state->HoverKind || newCategory != state->HoverCategory || newShortcut != state->HoverShortcut) {
+        state->HoverKind = newKind;
+        state->HoverCategory = newCategory;
+        state->HoverShortcut = newShortcut;
+        // 标题栏按钮：悬停片刻后显示悬浮提示
+        if (state->Window != NULL) {
+            KillTimer(state->Window, TimerIdTooltip);
+        }
+        state->TooltipVisible = FALSE;
+        if ((newKind == HoverAddButton || newKind == HoverPinButton) && state->Window != NULL) {
+            SetTimer(state->Window, TimerIdTooltip, 450, NULL);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void HandleAddCategory(WindowState* state)
+{
+    if (state->Menu.CategoryCount >= MaxMenuCategories) {
+        MessageBoxW(state->Window, L"菜单数量已达上限（最多 32 个）。", L"抽屉菜单", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    wchar_t nameText[MenuNameCapacity] = L"";
+    wchar_t commandText[MenuPathCapacity] = L"";
+    wchar_t iconText[MenuPathCapacity] = L"";
+
+    // 输入框打开期间暂停自动收起
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    BOOL accepted = MenuItemDialogShow(state->Instance, state->Window, L"添加菜单", FALSE,
+        nameText, ARRAYSIZE(nameText), commandText, ARRAYSIZE(commandText),
+        iconText, ARRAYSIZE(iconText), &state->Config);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    if (!accepted) {
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+
+    if (!MenuStoreAddCategory(&state->Menu, nameText)) {
+        MessageBoxW(state->Window, L"添加菜单失败：名称不能为空。", L"抽屉菜单", MB_OK | MB_ICONWARNING);
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+    if (iconText[0] != L'\0') {
+        MenuStoreSetCategoryIcon(&state->Menu, state->Menu.CategoryCount - 1, iconText);
+        RemoveCategoryIconCacheEntry(state, iconText);
+    }
+    ZeroMemory(&state->CategoryViews[state->Menu.CategoryCount - 1], sizeof(CategoryViewState));
+
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    state->MenuScroll = layout.MaxScroll; // 滚动到底部，显示新增菜单
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+
+    SaveMenuConfig(state);
+    LoggerInfo(L"添加菜单：%ls（图标：%ls）", nameText, iconText[0] != L'\0' ? iconText : L"默认");
+    InvalidateRect(state->Window, NULL, TRUE);
+    ScheduleHideIfNeeded(state);
+}
+
+static void HandleAddShortcut(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    if (state->Menu.Categories[categoryIndex].ShortcutCount >= MaxMenuShortcuts) {
+        MessageBoxW(state->Window, L"快捷方式数量已达上限（每个菜单最多 32 个）。", L"抽屉菜单", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    wchar_t nameText[MenuNameCapacity] = L"";
+    wchar_t commandText[MenuPathCapacity] = L"";
+
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    BOOL accepted = MenuItemDialogShow(state->Instance, state->Window, L"添加快捷方式", TRUE,
+        nameText, ARRAYSIZE(nameText), commandText, ARRAYSIZE(commandText), NULL, 0, &state->Config);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    if (!accepted) {
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+
+    if (!MenuStoreAddShortcut(&state->Menu, categoryIndex, nameText, commandText)) {
+        MessageBoxW(state->Window, L"添加快捷方式失败：名称不能为空。", L"抽屉菜单", MB_OK | MB_ICONWARNING);
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+
+    ClampMenuScroll(state);
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+
+    SaveMenuConfig(state);
+    LoggerInfo(L"添加快捷方式：%ls（菜单：%ls，命令：%ls）",
+        nameText, state->Menu.Categories[categoryIndex].Name, commandText);
+    InvalidateRect(state->Window, NULL, TRUE);
+    ScheduleHideIfNeeded(state);
+}
+
+// 删除前的确认提示（提示框期间暂停自动收起）
+static BOOL ConfirmDelete(WindowState* state, const wchar_t* message)
+{
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    int result = MessageBoxW(state->Window, message, L"删除确认",
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    ScheduleHideIfNeeded(state);
+    return result == IDYES;
+}
+
+static void HandleRemoveMenuItem(WindowState* state, int categoryIndex, int shortcutIndex)
+{
+    wchar_t removedName[MenuNameCapacity];
+    removedName[0] = L'\0';
+    wchar_t confirmMessage[256];
+
+    if (shortcutIndex < 0) {
+        // 删除一级菜单（及其下所有快捷方式）
+        if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+            return;
+        }
+        StringCchCopyW(removedName, ARRAYSIZE(removedName), state->Menu.Categories[categoryIndex].Name);
+        int shortcutCount = state->Menu.Categories[categoryIndex].ShortcutCount;
+        if (shortcutCount > 0) {
+            StringCchPrintfW(confirmMessage, ARRAYSIZE(confirmMessage),
+                L"确定要删除菜单“%ls”吗？\n该菜单下的 %d 个快捷方式也会一并删除。", removedName, shortcutCount);
+        } else {
+            StringCchPrintfW(confirmMessage, ARRAYSIZE(confirmMessage),
+                L"确定要删除菜单“%ls”吗？", removedName);
+        }
+        if (!ConfirmDelete(state, confirmMessage)) {
+            LoggerInfo(L"已取消删除菜单：%ls", removedName);
+            return;
+        }
+        if (!MenuStoreRemoveCategory(&state->Menu, categoryIndex)) {
+            return;
+        }
+        for (int index = categoryIndex; index < state->Menu.CategoryCount; index++) {
+            state->CategoryViews[index] = state->CategoryViews[index + 1];
+        }
+        ZeroMemory(&state->CategoryViews[state->Menu.CategoryCount], sizeof(CategoryViewState));
+        LoggerInfo(L"删除菜单：%ls", removedName);
+    } else {
+        // 删除二级快捷方式
+        if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+            return;
+        }
+        const MenuCategory* category = &state->Menu.Categories[categoryIndex];
+        if (shortcutIndex >= category->ShortcutCount) {
+            return;
+        }
+        StringCchCopyW(removedName, ARRAYSIZE(removedName), category->Shortcuts[shortcutIndex].Name);
+        StringCchPrintfW(confirmMessage, ARRAYSIZE(confirmMessage),
+            L"确定要删除快捷方式“%ls”吗？", removedName);
+        if (!ConfirmDelete(state, confirmMessage)) {
+            LoggerInfo(L"已取消删除快捷方式：%ls", removedName);
+            return;
+        }
+        if (!MenuStoreRemoveShortcut(&state->Menu, categoryIndex, shortcutIndex)) {
+            return;
+        }
+        LoggerInfo(L"删除快捷方式：%ls", removedName);
+    }
+
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    ClampMenuScroll(state);
+    SaveMenuConfig(state);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+static void ShowLaunchStatus(WindowState* state, int categoryIndex, int shortcutIndex, BOOL failed, const wchar_t* text)
+{
+    state->LaunchFeedbackActive = TRUE;
+    state->LaunchCategory = categoryIndex;
+    state->LaunchShortcut = shortcutIndex;
+    state->LaunchStatusFailed = failed;
+    StringCchCopyW(state->LaunchStatusText, ARRAYSIZE(state->LaunchStatusText), text);
+    if (state->Window != NULL) {
+        KillTimer(state->Window, TimerIdLaunchStatus);
+        SetTimer(state->Window, TimerIdLaunchStatus, 1800, NULL);
+        InvalidateRect(state->Window, NULL, FALSE);
+        UpdateWindow(state->Window); // 立即刷新，让用户在慢程序启动期间也能看到反馈
+    }
+}
+
+static DWORD WINAPI LaunchWorkerThread(LPVOID parameter)
+{
+    LaunchRequest* request = (LaunchRequest*)parameter;
+    HRESULT comResult = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HINSTANCE result = ShellExecuteW(NULL, L"open", request->Command, NULL, NULL, SW_SHOWNORMAL);
+    if (SUCCEEDED(comResult)) {
+        CoUninitialize();
+    }
+    request->Result = (INT_PTR)result;
+    if (request->Window == NULL || !PostMessageW(request->Window, LaunchResultMessage, 0, (LPARAM)request)) {
+        HeapFree(GetProcessHeap(), 0, request);
+    }
+    return 0;
+}
+
+static void LaunchShortcut(WindowState* state, int categoryIndex, int shortcutIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    const MenuCategory* category = &state->Menu.Categories[categoryIndex];
+    if (shortcutIndex < 0 || shortcutIndex >= category->ShortcutCount) {
+        return;
+    }
+    const ShortcutItem* shortcut = &category->Shortcuts[shortcutIndex];
+    if (shortcut->Command[0] == L'\0') {
+        MessageBoxW(state->Window, L"该快捷方式未配置命令，无法启动。", L"抽屉菜单", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    // 点击后立刻给出"正在启动"反馈；ShellExecuteW 放到后台线程，避免慢程序阻塞界面
+    wchar_t statusText[160];
+    StringCchPrintfW(statusText, ARRAYSIZE(statusText), L"正在启动：%ls…", shortcut->Name);
+    ShowLaunchStatus(state, categoryIndex, shortcutIndex, FALSE, statusText);
+
+    LaunchRequest* request = (LaunchRequest*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LaunchRequest));
+    if (request == NULL) {
+        StringCchPrintfW(statusText, ARRAYSIZE(statusText), L"启动失败：%ls", shortcut->Name);
+        ShowLaunchStatus(state, categoryIndex, shortcutIndex, TRUE, statusText);
+        LoggerError(L"启动快捷方式失败（内存不足）：%ls", shortcut->Name);
+        return;
+    }
+    request->Window = state->Window;
+    request->CategoryIndex = categoryIndex;
+    request->ShortcutIndex = shortcutIndex;
+    StringCchCopyW(request->Name, ARRAYSIZE(request->Name), shortcut->Name);
+    StringCchCopyW(request->Command, ARRAYSIZE(request->Command), shortcut->Command);
+
+    HANDLE thread = CreateThread(NULL, 0, LaunchWorkerThread, request, 0, NULL);
+    if (thread != NULL) {
+        CloseHandle(thread);
+    } else {
+        // 线程创建失败时退回同步调用（仍会通过消息回传结果）
+        LaunchWorkerThread(request);
+    }
+}
+
+// 拖入文件创建快捷方式：根据拖放位置判断目标一级菜单
+static int FindDropTargetCategory(WindowState* state, POINT point)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    for (int index = 0; index < layout.RowCount; index++) {
+        const MenuRowLayout* row = &layout.Rows[index];
+        if (PtInRect(&row->Rect, point) && PtInRect(&row->ClipRect, point)) {
+            return row->CategoryIndex;
+        }
+    }
+    // 未落在某一行上：使用当前展开的菜单
+    for (int index = 0; index < state->Menu.CategoryCount; index++) {
+        if (state->CategoryViews[index].Expanded) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+static BOOL DropCategoryNameExists(const WindowState* state, const wchar_t* name)
+{
+    for (int index = 0; index < state->Menu.CategoryCount; index++) {
+        if (lstrcmpiW(state->Menu.Categories[index].Name, name) == 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static int CreateDropCategory(WindowState* state)
+{
+    if (state->Menu.CategoryCount >= MaxMenuCategories) {
+        return -1;
+    }
+    wchar_t name[MenuNameCapacity];
+    StringCchCopyW(name, ARRAYSIZE(name), L"拖入");
+    int suffix = 2;
+    while (DropCategoryNameExists(state, name) && suffix < 100) {
+        StringCchPrintfW(name, ARRAYSIZE(name), L"拖入 %d", suffix++);
+    }
+    if (!MenuStoreAddCategory(&state->Menu, name)) {
+        return -1;
+    }
+    int newIndex = state->Menu.CategoryCount - 1;
+    ZeroMemory(&state->CategoryViews[newIndex], sizeof(CategoryViewState));
+    return newIndex;
+}
+
+// 由文件路径生成快捷方式名称（优先使用资源管理器显示名）
+static void BuildShortcutNameFromPath(const wchar_t* path, wchar_t* nameBuffer, int capacity)
+{
+    if (nameBuffer == NULL || capacity <= 0) {
+        return;
+    }
+    nameBuffer[0] = L'\0';
+    if (path == NULL || path[0] == L'\0') {
+        return;
+    }
+    SHFILEINFOW fileInfo;
+    ZeroMemory(&fileInfo, sizeof(fileInfo));
+    if (SHGetFileInfoW(path, 0, &fileInfo, sizeof(fileInfo), SHGFI_DISPLAYNAME) != 0 &&
+        fileInfo.szDisplayName[0] != L'\0') {
+        StringCchCopyW(nameBuffer, (size_t)capacity, fileInfo.szDisplayName);
+        return;
+    }
+    const wchar_t* baseName = path;
+    for (const wchar_t* p = path; *p != L'\0'; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            baseName = p + 1;
+        }
+    }
+    StringCchCopyW(nameBuffer, (size_t)capacity, baseName);
+    wchar_t* dot = wcsrchr(nameBuffer, L'.');
+    if (dot != NULL && dot != nameBuffer) {
+        *dot = L'\0';
+    }
+    if (nameBuffer[0] == L'\0') {
+        StringCchCopyW(nameBuffer, (size_t)capacity, baseName);
+    }
+}
+
+static void HandleDroppedFiles(WindowState* state, HDROP drop, POINT dropPoint)
+{
+    UINT fileCount = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    if (fileCount == 0) {
+        return;
+    }
+
+    int categoryIndex = FindDropTargetCategory(state, dropPoint);
+    if (categoryIndex < 0) {
+        categoryIndex = CreateDropCategory(state);
+        if (categoryIndex < 0) {
+            MessageBoxW(state->Window, L"菜单数量已达上限，无法创建新菜单。", L"拖入创建快捷方式", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+    }
+
+    int addedCount = 0;
+    int skippedCount = 0;
+    for (UINT fileIndex = 0; fileIndex < fileCount; fileIndex++) {
+        wchar_t filePath[MenuPathCapacity];
+        filePath[0] = L'\0';
+        UINT length = DragQueryFileW(drop, fileIndex, filePath, ARRAYSIZE(filePath));
+        if (length == 0 || length >= ARRAYSIZE(filePath)) {
+            skippedCount++;
+            continue;
+        }
+        wchar_t shortcutName[MenuNameCapacity];
+        BuildShortcutNameFromPath(filePath, shortcutName, ARRAYSIZE(shortcutName));
+        if (shortcutName[0] == L'\0') {
+            shortcutName[0] = L'?';
+            shortcutName[1] = L'\0';
+        }
+        if (!MenuStoreAddShortcut(&state->Menu, categoryIndex, shortcutName, filePath)) {
+            skippedCount++;
+            continue;
+        }
+        addedCount++;
+        LoggerInfo(L"拖入创建快捷方式：%ls（菜单：%ls，命令：%ls）",
+            shortcutName, state->Menu.Categories[categoryIndex].Name, filePath);
+    }
+
+    if (addedCount == 0) {
+        if (skippedCount > 0) {
+            MessageBoxW(state->Window, L"无法添加快捷方式（可能该菜单的快捷方式数量已达上限）。",
+                L"拖入创建快捷方式", MB_OK | MB_ICONINFORMATION);
+        }
+        return;
+    }
+
+    // 显示目标菜单（未展开时展开）
+    if (!state->CategoryViews[categoryIndex].Expanded) {
+        ToggleCategoryExpand(state, categoryIndex);
+    }
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    ClampMenuScroll(state);
+    SaveMenuConfig(state);
+    InvalidateRect(state->Window, NULL, TRUE);
+    if (skippedCount > 0) {
+        MessageBoxW(state->Window, L"部分文件未添加（快捷方式数量已达上限）。", L"拖入创建快捷方式", MB_OK | MB_ICONINFORMATION);
+    }
+    ScheduleHideIfNeeded(state);
+}
+
+// 双击一级菜单名称：重命名
+static void HandleRenameCategory(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    wchar_t oldName[MenuNameCapacity];
+    StringCchCopyW(oldName, ARRAYSIZE(oldName), state->Menu.Categories[categoryIndex].Name);
+
+    wchar_t nameText[MenuNameCapacity];
+    StringCchCopyW(nameText, ARRAYSIZE(nameText), oldName);
+    wchar_t commandText[MenuPathCapacity] = L"";
+
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    BOOL accepted = MenuItemDialogShow(state->Instance, state->Window, L"重命名菜单", FALSE,
+        nameText, ARRAYSIZE(nameText), commandText, ARRAYSIZE(commandText), NULL, 0, &state->Config);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    if (!accepted) {
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+    if (lstrcmpW(nameText, oldName) == 0) {
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+    if (!MenuStoreSetCategoryName(&state->Menu, categoryIndex, nameText)) {
+        MessageBoxW(state->Window, L"重命名失败：名称不能为空。", L"抽屉菜单", MB_OK | MB_ICONWARNING);
+        ScheduleHideIfNeeded(state);
+        return;
+    }
+
+    SaveMenuConfig(state);
+    LoggerInfo(L"重命名菜单：“%ls”→“%ls”", oldName, state->Menu.Categories[categoryIndex].Name);
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    InvalidateRect(state->Window, NULL, TRUE);
+    ScheduleHideIfNeeded(state);
+}
+
+static void HandleClientLeftClick(WindowState* state, POINT point)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+
+    if (PtInRect(&layout.AddButtonRect, point)) {
+        HandleAddCategory(state);
+        return;
+    }
+
+    RECT pinButton = GetTitlePinButtonRect(state);
+    if (PtInRect(&pinButton, point)) {
+        LoggerInfo(L"图钉按钮：%ls", state->Config.AutoHide ? L"锁定窗体（固定显示）" : L"取消锁定（恢复自动隐藏）");
+        KillTimer(state->Window, TimerIdTooltip);
+        state->TooltipVisible = FALSE;
+        ToggleAutoHide(state);
+        return;
+    }
+
+    // 垂直滚动条：拖动滑块 / 点击轨道翻页
+    if (layout.MaxScroll > 0) {
+        if (PtInRect(&layout.ScrollThumbRect, point)) {
+            BeginScrollDrag(state, point.y);
+            return;
+        }
+        if (PtInRect(&layout.ScrollTrackRect, point)) {
+            if (point.y < layout.ScrollThumbRect.top) {
+                ScrollMenuBy(state, -layout.PageScroll);
+            } else if (point.y >= layout.ScrollThumbRect.bottom) {
+                ScrollMenuBy(state, layout.PageScroll);
+            }
+            return;
+        }
+    }
+
+    if (IsAnyCategoryAnimating(state)) {
+        return;
+    }
+
+    for (int index = 0; index < layout.RowCount; index++) {
+        const MenuRowLayout* row = &layout.Rows[index];
+        if (!PtInRect(&row->Rect, point) || !PtInRect(&row->ClipRect, point)) {
+            continue;
+        }
+        if (row->Kind == MenuRowAddShortcut) {
+            HandleAddShortcut(state, row->CategoryIndex);
+            return;
+        }
+        if (PtInRect(&row->DeleteRect, point)) {
+            HandleRemoveMenuItem(state, row->CategoryIndex, row->ShortcutIndex);
+            return;
+        }
+        if (row->Kind == MenuRowCategory) {
+            state->LastCategoryClick = row->CategoryIndex;
+            ToggleCategoryExpand(state, row->CategoryIndex);
+        } else {
+            LaunchShortcut(state, row->CategoryIndex, row->ShortcutIndex);
+        }
+        return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 停靠 / 右键菜单 / 托盘
+// ---------------------------------------------------------------------------
+
+static void SetDockEdge(WindowState* state, DockEdge edge)
+{
+    BOOL changed = state->Config.Edge != edge;
+    BOOL wasHidden = !state->ShouldShow;
+    state->DockMonitor = MonitorFromWindow(state->Window, MONITOR_DEFAULTTONEAREST);
+    state->Config.Edge = edge;
+    LoggerInfo(L"停靠边缘切换为：%ls", GetEdgeDisplayName(edge));
+    if (changed) {
+        SaveWindowConfig(state);
+    }
+    if (wasHidden) {
+        // 隐藏状态下切换停靠边：先移到新边缘外侧，再从新边缘滑出
+        KillTimer(state->Window, TimerIdEdgeMonitor);
+        RECT hiddenRect = ComputePanelRect(state, FALSE);
+        SetWindowRect(state->Window, &hiddenRect);
+    }
+    ApplyVisibility(state, TRUE, TRUE);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+static void ToggleAutoHide(WindowState* state)
+{
+    state->Config.AutoHide = state->Config.AutoHide ? 0 : 1;
+    LoggerInfo(L"自动隐藏已%ls", state->Config.AutoHide ? L"开启" : L"关闭");
+    SaveWindowConfig(state);
+    if (!state->Config.AutoHide) {
+        ApplyVisibility(state, TRUE, TRUE);
+    } else if (IsCursorInsideWindow(state->Window)) {
+        ApplyVisibility(state, TRUE, TRUE);
+    } else {
+        ApplyVisibility(state, FALSE, TRUE);
+    }
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+static void ApplyConfigFromSettings(WindowState* state, const AppConfig* newConfig)
+{
+    state->Config = *newConfig;
+    ConfigClamp(&state->Config);
+    UpdateThemePalette(state);
+    if (state->ShouldShow) {
+        state->DockMonitor = MonitorFromWindow(state->Window, MONITOR_DEFAULTTONEAREST);
+    }
+    LoggerInfo(L"设置已应用（界面风格=%ls，强调色=%06X，停靠=%ls，面板厚度=%d，自动隐藏=%ls，隐藏延迟=%d 毫秒，动画时长=%d 毫秒）",
+        ConfigThemeToText(state->Config.Theme), (unsigned int)(state->Config.AccentColor & 0xFFFFFF),
+        GetEdgeDisplayName(state->Config.Edge), state->Config.PanelSize,
+        state->Config.AutoHide ? L"开启" : L"关闭", state->Config.HideDelayMs, state->Config.AnimationMs);
+    SaveWindowConfig(state);
+    ApplyVisibility(state, TRUE, TRUE);
+    ClampMenuScroll(state);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+static void OpenSettingsWindow(WindowState* state)
+{
+    // 打开设置窗体前重新读取配置文件，确保显示的是当前最新配置
+    AppConfig edited = state->Config;
+    wchar_t configFile[MAX_PATH];
+    if (AppPathGetConfigFile(configFile, ARRAYSIZE(configFile))) {
+        AppConfig diskConfig;
+        ConfigLoadResult result = ConfigLoad(&diskConfig, configFile);
+        if (result == ConfigLoadSuccess) {
+            edited = diskConfig;
+            LoggerInfo(L"设置窗体读取当前配置：%ls（界面风格=%ls，强调色=%06X，停靠=%ls，面板厚度=%d，自动隐藏=%ls，隐藏延迟=%d 毫秒，动画时长=%d 毫秒）",
+                configFile, ConfigThemeToText(edited.Theme), (unsigned int)(edited.AccentColor & 0xFFFFFF),
+                GetEdgeDisplayName(edited.Edge), edited.PanelSize,
+                edited.AutoHide ? L"开启" : L"关闭", edited.HideDelayMs, edited.AnimationMs);
+        } else if (result == ConfigLoadFailed) {
+            LoggerError(L"设置窗体读取配置文件失败，保留原文件不覆盖，使用当前内存配置：%ls", configFile);
+        }
+    }
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    BOOL accepted = SettingsWindowShow(state->Instance, state->Window, &edited);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    if (accepted) {
+        ApplyConfigFromSettings(state, &edited);
+    } else {
+        ScheduleHideIfNeeded(state);
+    }
+}
+
+// 选择图标文件（.ico 图标 / 程序 / 快捷方式 / 文件）
+static BOOL PickMenuIconFile(HWND owner, wchar_t* pathBuffer, int capacity, const wchar_t* initialPath)
+{
+    wchar_t filePath[MenuPathCapacity];
+    filePath[0] = L'\0';
+    if (initialPath != NULL && initialPath[0] != L'\0') {
+        StringCchCopyW(filePath, ARRAYSIZE(filePath), initialPath);
+    }
+    const wchar_t* filter = L"图标与程序 (*.ico;*.exe;*.dll;*.lnk;*.cpl;*.scr)\0*.ico;*.exe;*.dll;*.lnk;*.cpl;*.scr\0所有文件 (*.*)\0*.*\0";
+
+    OPENFILENAMEW openFile = { 0 };
+    openFile.lStructSize = sizeof(openFile);
+    openFile.hwndOwner = owner;
+    openFile.lpstrFilter = filter;
+    openFile.nFilterIndex = 1;
+    openFile.lpstrFile = filePath;
+    openFile.nMaxFile = ARRAYSIZE(filePath);
+    openFile.lpstrTitle = L"选择菜单图标";
+    openFile.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+
+    if (!GetOpenFileNameW(&openFile)) {
+        return FALSE;
+    }
+    StringCchCopyW(pathBuffer, (size_t)capacity, filePath);
+    return TRUE;
+}
+
+static void HandleSetCategoryIcon(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    wchar_t chosenPath[MenuPathCapacity];
+    chosenPath[0] = L'\0';
+    state->MenuOpen = TRUE;
+    state->ModalDialogOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    BOOL picked = PickMenuIconFile(state->Window, chosenPath, ARRAYSIZE(chosenPath),
+        state->Menu.Categories[categoryIndex].IconPath);
+    state->ModalDialogOpen = FALSE;
+    state->MenuOpen = FALSE;
+    if (picked) {
+        wchar_t oldIconPath[MenuPathCapacity];
+        StringCchCopyW(oldIconPath, ARRAYSIZE(oldIconPath), state->Menu.Categories[categoryIndex].IconPath);
+        MenuStoreSetCategoryIcon(&state->Menu, categoryIndex, chosenPath);
+        RemoveCategoryIconCacheEntry(state, oldIconPath);
+        RemoveCategoryIconCacheEntry(state, chosenPath);
+        SaveMenuConfig(state);
+        LoggerInfo(L"设置菜单“%ls”图标：%ls", state->Menu.Categories[categoryIndex].Name, chosenPath);
+        InvalidateRect(state->Window, NULL, TRUE);
+    }
+    ScheduleHideIfNeeded(state);
+}
+
+static void HandleClearCategoryIcon(WindowState* state, int categoryIndex)
+{
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    wchar_t oldIconPath[MenuPathCapacity];
+    StringCchCopyW(oldIconPath, ARRAYSIZE(oldIconPath), state->Menu.Categories[categoryIndex].IconPath);
+    MenuStoreSetCategoryIcon(&state->Menu, categoryIndex, L"");
+    RemoveCategoryIconCacheEntry(state, oldIconPath);
+    SaveMenuConfig(state);
+    LoggerInfo(L"恢复菜单“%ls”默认首字图标", state->Menu.Categories[categoryIndex].Name);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+static void HandleMenuCommand(WindowState* state, int command)
+{
+    switch (command) {
+    case MenuCommandDockLeft:
+        SetDockEdge(state, DockEdgeLeft);
+        break;
+    case MenuCommandDockRight:
+        SetDockEdge(state, DockEdgeRight);
+        break;
+    case MenuCommandDockTop:
+        SetDockEdge(state, DockEdgeTop);
+        break;
+    case MenuCommandDockBottom:
+        SetDockEdge(state, DockEdgeBottom);
+        break;
+    case MenuCommandToggleAutoHide:
+        ToggleAutoHide(state);
+        break;
+    case MenuCommandSettings:
+        OpenSettingsWindow(state);
+        break;
+    case MenuCommandSetCategoryIcon:
+        HandleSetCategoryIcon(state, state->ContextCategoryIndex);
+        break;
+    case MenuCommandClearCategoryIcon:
+        HandleClearCategoryIcon(state, state->ContextCategoryIndex);
+        break;
+    case MenuCommandExit:
+        LoggerInfo(L"用户选择退出");
+        DestroyWindow(state->Window);
+        break;
+    default:
+        break;
+    }
+}
+
+static void ShowContextMenu(WindowState* state)
+{
+    if (state->Window == NULL || state->ModalDialogOpen) {
+        return;
+    }
+    POINT cursor;
+    GetCursorPos(&cursor);
+
+    HMENU menu = CreatePopupMenu();
+    HMENU dockMenu = CreatePopupMenu();
+    if (menu == NULL || dockMenu == NULL) {
+        if (dockMenu != NULL) {
+            DestroyMenu(dockMenu);
+        }
+        if (menu != NULL) {
+            DestroyMenu(menu);
+        }
+        return;
+    }
+
+    AppendMenuW(dockMenu, MF_STRING | (state->Config.Edge == DockEdgeLeft ? MF_CHECKED : 0), MenuCommandDockLeft, L"左侧边缘");
+    AppendMenuW(dockMenu, MF_STRING | (state->Config.Edge == DockEdgeRight ? MF_CHECKED : 0), MenuCommandDockRight, L"右侧边缘");
+    AppendMenuW(dockMenu, MF_STRING | (state->Config.Edge == DockEdgeTop ? MF_CHECKED : 0), MenuCommandDockTop, L"顶部边缘");
+    AppendMenuW(dockMenu, MF_STRING | (state->Config.Edge == DockEdgeBottom ? MF_CHECKED : 0), MenuCommandDockBottom, L"底部边缘");
+
+    // 判断右键位置是否落在某个一级菜单行上，是则提供该菜单的图标设置
+    int contextCategory = -1;
+    POINT clientPoint = cursor;
+    ScreenToClient(state->Window, &clientPoint);
+    if (state->ShouldShow && IsWindowVisible(state->Window)) {
+        MenuLayout layout;
+        ComputeMenuLayout(state, &layout);
+        for (int index = 0; index < layout.RowCount; index++) {
+            const MenuRowLayout* row = &layout.Rows[index];
+            if (row->Kind == MenuRowCategory && PtInRect(&row->Rect, clientPoint) &&
+                PtInRect(&row->ClipRect, clientPoint)) {
+                contextCategory = row->CategoryIndex;
+                break;
+            }
+        }
+    }
+    state->ContextCategoryIndex = contextCategory;
+    if (contextCategory >= 0 && contextCategory < state->Menu.CategoryCount) {
+        AppendMenuW(menu, MF_STRING, MenuCommandSetCategoryIcon, L"设置菜单图标...");
+        if (state->Menu.Categories[contextCategory].IconPath[0] != L'\0') {
+            AppendMenuW(menu, MF_STRING, MenuCommandClearCategoryIcon, L"恢复默认菜单图标");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    }
+
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)dockMenu, L"停靠位置");
+    AppendMenuW(menu, MF_STRING | (state->Config.AutoHide ? MF_CHECKED : 0), MenuCommandToggleAutoHide, L"自动隐藏");
+    AppendMenuW(menu, MF_STRING, MenuCommandSettings, L"设置...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, MenuCommandExit, L"退出");
+
+    state->MenuOpen = TRUE;
+    KillTimer(state->Window, TimerIdHideDelay);
+    SetForegroundWindow(state->Window);
+    int command = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        cursor.x, cursor.y, state->Window, NULL);
+    PostMessageW(state->Window, WM_NULL, 0, 0);
+    state->MenuOpen = FALSE;
+    DestroyMenu(menu);
+
+    if (command != 0) {
+        HandleMenuCommand(state, command);
+    }
+}
+
+static BOOL AddTrayIcon(WindowState* state)
+{
+    if (state->TrayAdded) {
+        return TRUE;
+    }
+    NOTIFYICONDATAW data = { 0 };
+    data.cbSize = sizeof(data);
+    data.hWnd = state->Window;
+    data.uID = TrayIconId;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = TrayCallbackMessage;
+    data.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    StringCchCopyW(data.szTip, ARRAYSIZE(data.szTip), L"LiuyTools 抽屉菜单");
+    state->TrayData = data;
+    state->TrayAdded = Shell_NotifyIconW(NIM_ADD, &data) ? TRUE : FALSE;
+    return state->TrayAdded;
+}
+
+static void RemoveTrayIcon(WindowState* state)
+{
+    if (state->TrayAdded) {
+        Shell_NotifyIconW(NIM_DELETE, &state->TrayData);
+        state->TrayAdded = FALSE;
+    }
+}
+
+static void HandleTrayClick(WindowState* state, UINT eventMessage)
+{
+    if (state->ModalDialogOpen) {
+        return;
+    }
+    if (eventMessage == WM_LBUTTONUP) {
+        if (state->ShouldShow) {
+            ApplyVisibility(state, FALSE, TRUE);
+        } else {
+            ApplyVisibility(state, TRUE, TRUE);
+            KillTimer(state->Window, TimerIdHideDelay); // 由托盘呼出时先保持显示，等待鼠标移入后再按离开规则收起
+        }
+    } else if (eventMessage == WM_RBUTTONUP || eventMessage == WM_CONTEXTMENU) {
+        ShowContextMenu(state);
+    }
+}
+
+// 拖动结束后吸附到最近的屏幕边缘
+static void SnapToEdge(WindowState* state)
+{
+    RECT windowRect;
+    GetWindowRect(state->Window, &windowRect);
+
+    // 以拖动落下位置所在的显示器作为新的停靠目标显示器
+    state->DockMonitor = MonitorFromWindow(state->Window, MONITOR_DEFAULTTONEAREST);
+    RECT work = GetTargetWorkArea(state);
+    long distanceLeft = labs(windowRect.left - work.left);
+    long distanceRight = labs(work.right - windowRect.right);
+    long distanceTop = labs(windowRect.top - work.top);
+    long distanceBottom = labs(work.bottom - windowRect.bottom);
+
+    DockEdge edge = DockEdgeRight;
+    long best = distanceRight;
+    if (distanceLeft < best) {
+        best = distanceLeft;
+        edge = DockEdgeLeft;
+    }
+    if (distanceTop < best) {
+        best = distanceTop;
+        edge = DockEdgeTop;
+    }
+    if (distanceBottom < best) {
+        best = distanceBottom;
+        edge = DockEdgeBottom;
+    }
+
+    BOOL changed = state->Config.Edge != edge;
+    state->Config.Edge = edge;
+    LoggerInfo(L"窗体拖动结束，吸附到%ls", GetEdgeDisplayName(edge));
+    if (changed) {
+        SaveWindowConfig(state);
+    }
+    ApplyVisibility(state, TRUE, TRUE);
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+// ---------------------------------------------------------------------------
+// 绘制
+// ---------------------------------------------------------------------------
+
+// 获取一级菜单自定义图标（带缓存）；未设置或加载失败返回 NULL，使用首字图标
+static HICON GetCategoryIcon(WindowState* state, const wchar_t* iconPath)
+{
+    if (iconPath == NULL || iconPath[0] == L'\0') {
+        return NULL;
+    }
+    for (int index = 0; index < state->CategoryIconCacheCount; index++) {
+        if (wcscmp(state->CategoryIconCache[index].Command, iconPath) == 0) {
+            state->CategoryIconCache[index].LastUseTick = GetTickCount64();
+            return state->CategoryIconCache[index].Icon;
+        }
+    }
+
+    HICON icon = NULL;
+    const wchar_t* extension = wcsrchr(iconPath, L'.');
+    if (extension != NULL && lstrcmpiW(extension, L".ico") == 0) {
+        icon = (HICON)LoadImageW(NULL, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+    }
+    if (icon == NULL) {
+        SHFILEINFOW fileInfo;
+        ZeroMemory(&fileInfo, sizeof(fileInfo));
+        DWORD_PTR result = SHGetFileInfoW(iconPath, 0, &fileInfo, sizeof(fileInfo), SHGFI_ICON | SHGFI_LARGEICON);
+        if (result != 0 && fileInfo.hIcon != NULL) {
+            icon = fileInfo.hIcon;
+        }
+    }
+
+    ShortcutIconCacheEntry* entry = AllocateIconCacheEntry(state->CategoryIconCache,
+        &state->CategoryIconCacheCount, GetTickCount64());
+    StringCchCopyW(entry->Command, ARRAYSIZE(entry->Command), iconPath);
+    entry->Icon = icon;
+    return icon;
+}
+
+static RECT PaintRowIcon(WindowState* state, HDC dc, const RECT* row, const wchar_t* name, int cornerLogical,
+    const wchar_t* iconPath)
+{
+    int inset = ScaleValue(state, BaseMenuIconInset);
+    int iconSize = (row->bottom - row->top) - inset * 2;
+    if (iconSize < 1) {
+        iconSize = 1;
+    }
+    RECT iconRect;
+    iconRect.left = row->left + inset;
+    iconRect.top = row->top + inset;
+    iconRect.right = iconRect.left + iconSize;
+    iconRect.bottom = iconRect.top + iconSize;
+
+    HICON customIcon = GetCategoryIcon(state, iconPath);
+    if (customIcon != NULL) {
+        DrawIconEx(dc, iconRect.left, iconRect.top, customIcon,
+            iconRect.right - iconRect.left, iconRect.bottom - iconRect.top, 0, NULL, DI_NORMAL);
+        return iconRect;
+    }
+
+    HBRUSH iconBrush = CreateSolidBrush(state->Palette.IconBackground);
+    HGDIOBJ iconPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    HGDIOBJ iconOldBrush = SelectObject(dc, iconBrush);
+    int iconCorner = ScaleValue(state, cornerLogical);
+    RoundRect(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom, iconCorner, iconCorner);
+    SelectObject(dc, iconOldBrush);
+    SelectObject(dc, iconPen);
+    DeleteObject(iconBrush);
+
+    wchar_t firstCharacter[2] = { name[0], L'\0' };
+    SelectObject(dc, state->TitleFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, state->Palette.AccentText);
+    DrawTextW(dc, firstCharacter, -1, &iconRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    return iconRect;
+}
+
+// 卡片式背景：圆角 + 细描边，悬停时变为高亮色
+static void PaintCard(const WindowState* state, HDC dc, const RECT* rect, BOOL hovered)
+{
+    const ThemePalette* palette = &state->Palette;
+    int diameter = ScaleValue(state, palette->CornerRadius) * 2;
+    int borderWidth = ScaleValue(state, 1);
+    if (borderWidth < 1) {
+        borderWidth = 1;
+    }
+    HBRUSH brush = CreateSolidBrush(hovered ? palette->CardHoverBackground : palette->CardBackground);
+    HPEN pen = CreatePen(PS_SOLID, borderWidth, hovered ? palette->CardHoverBorder : palette->CardBorder);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rect->left, rect->top, rect->right, rect->bottom, diameter, diameter);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+// 删除按钮：悬停时显示与菜单行等高的长方形浅红底 + 红色 ×
+static void PaintDeleteButton(const WindowState* state, HDC dc, HFONT font, const RECT* deleteRect,
+    BOOL deleteHovered, int corner, int inset)
+{
+    (void)corner;
+    (void)inset;
+    int rectWidth = deleteRect->right - deleteRect->left;
+    int rectHeight = deleteRect->bottom - deleteRect->top;
+    int buttonWidth = ScaleValue(state, 34);
+    if (buttonWidth > rectWidth) {
+        buttonWidth = rectWidth;
+    }
+    if (buttonWidth < 1) {
+        buttonWidth = 1;
+    }
+    RECT buttonRect;
+    buttonRect.left = (deleteRect->left + deleteRect->right - buttonWidth) / 2;
+    buttonRect.right = buttonRect.left + buttonWidth;
+    buttonRect.top = deleteRect->top;
+    buttonRect.bottom = deleteRect->top + rectHeight;
+
+    if (deleteHovered) {
+        FillColorRect(dc, buttonRect.left, buttonRect.top, buttonRect.right, buttonRect.bottom,
+            state->Palette.DeleteHoverBackground);
+    }
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, deleteHovered ? state->Palette.DeleteHoverText : state->Palette.DeleteText);
+    DrawTextW(dc, L"×", -1, &buttonRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// 折叠箭头：折叠时朝右 “›”，展开时朝下 “⌄”
+static void PaintChevronArrow(HDC dc, const RECT* rect, BOOL expanded, int size, int thickness, COLORREF color)
+{
+    int centerX = (rect->left + rect->right) / 2;
+    int centerY = (rect->top + rect->bottom) / 2;
+    POINT points[3];
+    if (expanded) {
+        points[0].x = centerX - size;
+        points[0].y = centerY - size / 2;
+        points[1].x = centerX;
+        points[1].y = centerY + size / 2;
+        points[2].x = centerX + size;
+        points[2].y = centerY - size / 2;
+    } else {
+        points[0].x = centerX - size / 2;
+        points[0].y = centerY - size;
+        points[1].x = centerX + size / 2;
+        points[1].y = centerY;
+        points[2].x = centerX - size / 2;
+        points[2].y = centerY + size;
+    }
+    HPEN pen = CreatePen(PS_SOLID, thickness, color);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    Polyline(dc, points, 3);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+static void PaintCategoryRow(WindowState* state, HDC dc, const MenuRowLayout* row)
+{
+    int categoryIndex = row->CategoryIndex;
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    const wchar_t* nameText = state->Menu.Categories[categoryIndex].Name;
+    const wchar_t* iconPath = state->Menu.Categories[categoryIndex].IconPath;
+    const CategoryViewState* view = &state->CategoryViews[categoryIndex];
+    int corner = ScaleValue(state, state->Palette.CornerRadius <= 2 ? 4 : state->Palette.CornerRadius * 2);
+    BOOL itemHovered = state->HoverKind == HoverMenuItem && state->HoverCategory == categoryIndex &&
+        state->HoverShortcut < 0;
+    BOOL deleteHovered = state->HoverKind == HoverDeleteButton && state->HoverCategory == categoryIndex &&
+        state->HoverShortcut < 0;
+
+    PaintCard(state, dc, &row->Rect, itemHovered);
+
+    RECT iconRect = PaintRowIcon(state, dc, &row->Rect, nameText, 7, iconPath);
+
+    int textLeft = iconRect.right + ScaleValue(state, 10);
+    int textRight = row->DeleteRect.left - ScaleValue(state, 4);
+    if (textRight > textLeft) {
+        RECT nameRect = { textLeft, row->Rect.top, textRight, row->Rect.bottom };
+        SelectObject(dc, state->BodyFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, view->Expanded ? state->Palette.AccentText : state->Palette.InfoText);
+        DrawTextW(dc, nameText, -1, &nameRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    int arrowSize = ScaleValue(state, 5);
+    int arrowThickness = ScaleValue(state, 2);
+    if (arrowThickness < 1) {
+        arrowThickness = 1;
+    }
+    PaintChevronArrow(dc, &row->ChevronRect, view->Expanded, arrowSize, arrowThickness,
+        view->Expanded ? state->Palette.AccentText : state->Palette.ChevronText);
+
+    if (itemHovered || deleteHovered) {
+        PaintDeleteButton(state, dc, state->BodyFont, &row->DeleteRect, deleteHovered, corner, ScaleValue(state, 6));
+    }
+}
+
+// 图标下方名称：最多显示 6 个字，超出时显示前 5 个字 + “…”
+static void FormatShortcutName(const wchar_t* name, wchar_t* buffer, int capacity)
+{
+    if (buffer == NULL || capacity <= 0) {
+        return;
+    }
+    buffer[0] = L'\0';
+    if (name == NULL || name[0] == L'\0') {
+        return;
+    }
+
+    int length = lstrlenW(name);
+    if (length <= BaseShortcutNameChars) {
+        StringCchCopyW(buffer, (size_t)capacity, name);
+        return;
+    }
+
+    int outputLength = 0;
+    int index = 0;
+    int charCount = 0;
+    while (name[index] != L'\0' && charCount < BaseShortcutNameChars - 1) {
+        int step = 1;
+        if (name[index] >= 0xD800 && name[index] <= 0xDBFF &&
+            name[index + 1] >= 0xDC00 && name[index + 1] <= 0xDFFF) {
+            step = 2; // 不拆分代理对
+        }
+        if (outputLength + step + 1 >= capacity) {
+            break;
+        }
+        for (int offset = 0; offset < step; offset++) {
+            buffer[outputLength++] = name[index + offset];
+        }
+        index += step;
+        charCount++;
+    }
+    buffer[outputLength++] = L'…';
+    buffer[outputLength] = L'\0';
+}
+
+// 获取快捷方式对应的程序/文件图标（带缓存）；网址或取不到图标时返回 NULL，使用首字图标
+static HICON GetShortcutIcon(WindowState* state, const wchar_t* command)
+{
+    if (command == NULL || command[0] == L'\0') {
+        return NULL;
+    }
+    if (wcsstr(command, L"://") != NULL) {
+        return NULL;
+    }
+
+    for (int index = 0; index < state->IconCacheCount; index++) {
+        if (wcscmp(state->IconCache[index].Command, command) == 0) {
+            state->IconCache[index].LastUseTick = GetTickCount64();
+            return state->IconCache[index].Icon;
+        }
+    }
+
+    const wchar_t* target = command;
+    wchar_t resolvedPath[MAX_PATH];
+    BOOL hasPathPart = wcschr(command, L'\\') != NULL || wcschr(command, L'/') != NULL || wcschr(command, L':') != NULL;
+    if (!hasPathPart) {
+        DWORD found = SearchPathW(NULL, command, NULL, ARRAYSIZE(resolvedPath), resolvedPath, NULL);
+        if (found > 0 && found < ARRAYSIZE(resolvedPath)) {
+            target = resolvedPath;
+        }
+    }
+
+    HICON icon = NULL;
+    SHFILEINFOW fileInfo;
+    ZeroMemory(&fileInfo, sizeof(fileInfo));
+    DWORD_PTR result = SHGetFileInfoW(target, 0, &fileInfo, sizeof(fileInfo), SHGFI_ICON | SHGFI_LARGEICON);
+    if (result != 0 && fileInfo.hIcon != NULL) {
+        icon = fileInfo.hIcon;
+    }
+
+    ShortcutIconCacheEntry* entry = AllocateIconCacheEntry(state->IconCache,
+        &state->IconCacheCount, GetTickCount64());
+    StringCchCopyW(entry->Command, ARRAYSIZE(entry->Command), command);
+    entry->Icon = icon;
+    return icon;
+}
+
+// 绘制图标：有真实程序图标时画图标，否则画圆角首字徽标
+static void PaintTileIcon(WindowState* state, HDC dc, const RECT* tile, const wchar_t* name, HICON icon)
+{
+    int displaySize = ScaleValue(state, BaseShortcutIconSize);
+    RECT iconRect;
+    iconRect.left = tile->left + ((tile->right - tile->left) - displaySize) / 2;
+    iconRect.top = tile->top + ScaleValue(state, 8);
+    iconRect.right = iconRect.left + displaySize;
+    iconRect.bottom = iconRect.top + displaySize;
+
+    if (icon != NULL) {
+        DrawIconEx(dc, iconRect.left, iconRect.top, icon, displaySize, displaySize, 0, NULL, DI_NORMAL);
+        return;
+    }
+
+    HBRUSH iconBrush = CreateSolidBrush(state->Palette.IconBackground);
+    HGDIOBJ iconPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    HGDIOBJ iconOldBrush = SelectObject(dc, iconBrush);
+    int iconCorner = ScaleValue(state, 8);
+    RoundRect(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom, iconCorner, iconCorner);
+    SelectObject(dc, iconOldBrush);
+    SelectObject(dc, iconPen);
+    DeleteObject(iconBrush);
+
+    wchar_t firstCharacter[2] = { name[0], L'\0' };
+    SelectObject(dc, state->TitleFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, state->Palette.AccentText);
+    DrawTextW(dc, firstCharacter, -1, &iconRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+// 二级快捷方式：只显示图标 + 图标下方程序名称（最多 6 个字）
+static void PaintShortcutRow(WindowState* state, HDC dc, const MenuRowLayout* row)
+{
+    int categoryIndex = row->CategoryIndex;
+    int shortcutIndex = row->ShortcutIndex;
+    if (categoryIndex < 0 || categoryIndex >= state->Menu.CategoryCount) {
+        return;
+    }
+    const MenuCategory* category = &state->Menu.Categories[categoryIndex];
+    if (shortcutIndex < 0 || shortcutIndex >= category->ShortcutCount) {
+        return;
+    }
+    const ShortcutItem* shortcut = &category->Shortcuts[shortcutIndex];
+    BOOL itemHovered = state->HoverKind == HoverMenuItem && state->HoverCategory == categoryIndex &&
+        state->HoverShortcut == shortcutIndex;
+    BOOL deleteHovered = state->HoverKind == HoverDeleteButton && state->HoverCategory == categoryIndex &&
+        state->HoverShortcut == shortcutIndex;
+
+    PaintCard(state, dc, &row->Rect, itemHovered);
+
+    BOOL launching = state->LaunchFeedbackActive && state->LaunchCategory == categoryIndex &&
+        state->LaunchShortcut == shortcutIndex;
+    if (launching) {
+        // 启动反馈：高亮该图标的描边
+        int diameter = ScaleValue(state, state->Palette.CornerRadius) * 2;
+        int penWidth = ScaleValue(state, 2);
+        if (penWidth < 2) {
+            penWidth = 2;
+        }
+        HPEN pen = CreatePen(PS_SOLID, penWidth, state->LaunchStatusFailed
+            ? state->Palette.DeleteHoverText : state->Palette.AccentText);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(dc, row->Rect.left, row->Rect.top, row->Rect.right, row->Rect.bottom, diameter, diameter);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+
+    HICON icon = GetShortcutIcon(state, shortcut->Command);
+    PaintTileIcon(state, dc, &row->Rect, shortcut->Name, icon);
+
+    int displaySize = ScaleValue(state, BaseShortcutIconSize);
+    wchar_t labelText[32];
+    FormatShortcutName(shortcut->Name, labelText, ARRAYSIZE(labelText));
+    RECT nameRect;
+    nameRect.left = row->Rect.left + ScaleValue(state, 2);
+    nameRect.right = row->Rect.right - ScaleValue(state, 2);
+    nameRect.top = row->Rect.top + ScaleValue(state, 8) + displaySize + ScaleValue(state, 4);
+    nameRect.bottom = row->Rect.bottom - ScaleValue(state, 4);
+    if (nameRect.right > nameRect.left && nameRect.bottom > nameRect.top) {
+        SelectObject(dc, state->CommandFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, launching ? state->Palette.AccentText : state->Palette.InfoText);
+        DrawTextW(dc, labelText, -1, &nameRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // 图标右上角删除按钮：仅在悬停图标或删除按钮时显示；悬停删除时为浅红底红 ×
+    if (itemHovered || deleteHovered) {
+        int inset = ScaleValue(state, 2);
+        RECT buttonRect;
+        buttonRect.left = row->DeleteRect.left + inset;
+        buttonRect.top = row->DeleteRect.top + inset;
+        buttonRect.right = row->DeleteRect.right - inset;
+        buttonRect.bottom = row->DeleteRect.bottom - inset;
+        int deleteCorner = ScaleValue(state, 10);
+        if (deleteHovered) {
+            HBRUSH deleteBrush = CreateSolidBrush(state->Palette.DeleteHoverBackground);
+            HGDIOBJ savedPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            HGDIOBJ savedBrush = SelectObject(dc, deleteBrush);
+            RoundRect(dc, buttonRect.left, buttonRect.top, buttonRect.right, buttonRect.bottom, deleteCorner, deleteCorner);
+            SelectObject(dc, savedBrush);
+            SelectObject(dc, savedPen);
+            DeleteObject(deleteBrush);
+        }
+        SelectObject(dc, state->BodyFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, deleteHovered ? state->Palette.DeleteHoverText : state->Palette.DeleteText);
+        DrawTextW(dc, L"×", -1, &buttonRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+// 网格末尾的“添加快捷方式”图标
+static void PaintAddShortcutRow(WindowState* state, HDC dc, const MenuRowLayout* row)
+{
+    BOOL hovered = state->HoverKind == HoverAddShortcut && state->HoverCategory == row->CategoryIndex;
+    PaintCard(state, dc, &row->Rect, hovered);
+
+    PaintTileIcon(state, dc, &row->Rect, L"＋", NULL);
+
+    int displaySize = ScaleValue(state, BaseShortcutIconSize);
+    RECT nameRect;
+    nameRect.left = row->Rect.left + ScaleValue(state, 2);
+    nameRect.right = row->Rect.right - ScaleValue(state, 2);
+    nameRect.top = row->Rect.top + ScaleValue(state, 8) + displaySize + ScaleValue(state, 4);
+    nameRect.bottom = row->Rect.bottom - ScaleValue(state, 4);
+    if (nameRect.right > nameRect.left && nameRect.bottom > nameRect.top) {
+        SelectObject(dc, state->CommandFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, state->Palette.AccentText);
+        DrawTextW(dc, L"添加快捷方式", -1, &nameRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+// 标题栏图钉按钮：pinned = 锁定窗体（取消自动隐藏），否则恢复自动隐藏
+static void PaintTitlePinButton(WindowState* state, HDC dc, const RECT* rect, BOOL pinned, BOOL hovered)
+{
+    const ThemePalette* palette = &state->Palette;
+    int diameter = ScaleValue(state, palette->CornerRadius <= 2 ? 4 : palette->CornerRadius * 2);
+    if (hovered) {
+        HBRUSH hoverBg = CreateSolidBrush(MixColor(palette->TitleText, palette->TitleBackground, 0.82));
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ oldBrush = SelectObject(dc, hoverBg);
+        RoundRect(dc, rect->left, rect->top, rect->right, rect->bottom, diameter, diameter);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(hoverBg);
+    }
+
+    COLORREF iconColor = pinned ? palette->TitleText : MixColor(palette->TitleText, palette->TitleBackground, 0.55);
+    int centerX = (rect->left + rect->right) / 2;
+    int centerY = (rect->top + rect->bottom) / 2;
+    int unit = ScaleValue(state, 7);
+    if (unit < 4) {
+        unit = 4;
+    }
+
+    RECT head = { centerX - unit, centerY - unit, centerX + unit, centerY - unit / 2 };
+    POINT body[4] = {
+        { centerX - (unit * 3) / 5, centerY - unit / 2 },
+        { centerX + (unit * 3) / 5, centerY - unit / 2 },
+        { centerX + unit / 3, centerY + unit / 3 },
+        { centerX - unit / 3, centerY + unit / 3 }
+    };
+    int needleTop = centerY + unit / 3;
+    int needleBottom = centerY + unit;
+
+    if (pinned) {
+        HBRUSH brush = CreateSolidBrush(iconColor);
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        RoundRect(dc, head.left, head.top, head.right, head.bottom, unit / 2, unit / 2);
+        Polygon(dc, body, 4);
+        int needleHalf = ScaleValue(state, 1);
+        if (needleHalf < 1) {
+            needleHalf = 1;
+        }
+        RECT needle = { centerX - needleHalf, needleTop, centerX + needleHalf + 1, needleBottom };
+        FillRect(dc, &needle, brush);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(brush);
+    } else {
+        int penWidth = ScaleValue(state, 2);
+        if (penWidth < 1) {
+            penWidth = 1;
+        }
+        HPEN pen = CreatePen(PS_SOLID, penWidth, iconColor);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(dc, head.left, head.top, head.right, head.bottom, unit / 2, unit / 2);
+        Polygon(dc, body, 4);
+        MoveToEx(dc, centerX, needleTop, NULL);
+        LineTo(dc, centerX, needleBottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+    }
+}
+
+static void PaintWindow(WindowState* state, HWND window)
+{
+    PAINTSTRUCT paint;
+    HDC targetDc = BeginPaint(window, &paint);
+
+    RECT client;
+    GetClientRect(window, &client);
+    int width = client.right - client.left;
+    int height = client.bottom - client.top;
+    if (width <= 0 || height <= 0) {
+        EndPaint(window, &paint);
+        return;
+    }
+
+    // 双缓冲绘制：先画到内存位图再一次性拷贝到窗口，避免悬停高亮/滚动时闪烁抖动
+    HDC dc = CreateCompatibleDC(targetDc);
+    HBITMAP backBuffer = NULL;
+    HGDIOBJ oldBackBitmap = NULL;
+    if (dc != NULL) {
+        backBuffer = CreateCompatibleBitmap(targetDc, width, height);
+        if (backBuffer != NULL) {
+            oldBackBitmap = SelectObject(dc, backBuffer);
+        } else {
+            DeleteDC(dc);
+            dc = NULL;
+        }
+    }
+    if (dc == NULL) {
+        dc = targetDc; // 内存不足时回退为直接绘制
+    }
+
+    // 背景（支持柔和渐变）
+    PaintVerticalGradient(dc, 0, 0, width, height,
+        state->Palette.WindowBackground, state->Palette.WindowBackgroundBottom);
+
+    int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+    int padding = ScaleValue(state, BasePadding);
+
+    // 标题栏（渐变 + 底部分隔线）
+    PaintVerticalGradient(dc, 0, 0, width, titleHeight,
+        state->Palette.TitleBackground, state->Palette.TitleBackgroundBottom);
+    int dividerHeight = ScaleValue(state, 1);
+    if (dividerHeight < 1) {
+        dividerHeight = 1;
+    }
+    FillColorRect(dc, 0, titleHeight - dividerHeight, width, titleHeight, state->Palette.TitleDivider);
+
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+
+    int savedDc = SaveDC(dc);
+    SetBkMode(dc, TRANSPARENT);
+
+    SelectObject(dc, state->TitleFont);
+    SetTextColor(dc, state->Palette.TitleText);
+    RECT titleTextRect = { padding, 0, layout.AddButtonRect.left - padding / 2, titleHeight - dividerHeight };
+    DrawTextW(dc, L"LiuyTools", -1, &titleTextRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 标题栏“＋ 添加”：纯文字链接样式（无按钮底框）
+    BOOL addHovered = state->HoverKind == HoverAddButton;
+    SelectObject(dc, state->BodyFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, addHovered
+        ? MixColor(state->Palette.TitleText, state->Palette.AccentText, 0.55)
+        : state->Palette.TitleText);
+    DrawTextW(dc, L"＋ 添加", -1, &layout.AddButtonRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 标题栏右侧图钉按钮（锁定窗体 / 恢复自动隐藏）
+    RECT pinRect = GetTitlePinButtonRect(state);
+    PaintTitlePinButton(state, dc, &pinRect, state->Config.AutoHide == 0, state->HoverKind == HoverPinButton);
+
+    // 折叠菜单内容
+    int bodySavedDc = SaveDC(dc);
+    IntersectClipRect(dc, 0, titleHeight, width, height);
+    if (state->Menu.CategoryCount == 0) {
+        RECT emptyRect = layout.ListRect;
+        emptyRect.top += ScaleValue(state, 40);
+        emptyRect.bottom = emptyRect.top + ScaleValue(state, 32);
+        SelectObject(dc, state->TitleFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, state->Palette.EmptyText);
+        DrawTextW(dc, L"暂无菜单", -1, &emptyRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        emptyRect.top = emptyRect.bottom;
+        emptyRect.bottom = emptyRect.top + ScaleValue(state, 28);
+        SelectObject(dc, state->BodyFont);
+        DrawTextW(dc, L"点击右上角“＋ 添加”创建菜单", -1, &emptyRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        for (int index = 0; index < layout.RowCount; index++) {
+            const MenuRowLayout* row = &layout.Rows[index];
+            int rowSavedDc = SaveDC(dc);
+            IntersectClipRect(dc, row->ClipRect.left, row->ClipRect.top, row->ClipRect.right, row->ClipRect.bottom);
+            if (row->Kind == MenuRowCategory) {
+                PaintCategoryRow(state, dc, row);
+            } else if (row->Kind == MenuRowShortcut) {
+                PaintShortcutRow(state, dc, row);
+            } else {
+                PaintAddShortcutRow(state, dc, row);
+            }
+            RestoreDC(dc, rowSavedDc);
+        }
+    }
+    RestoreDC(dc, bodySavedDc);
+
+    // 垂直滚动条
+    if (layout.MaxScroll > 0) {
+        BOOL thumbActive = state->ScrollDragging || state->HoverKind == HoverScrollThumb;
+        HBRUSH trackBrush = CreateSolidBrush(state->Palette.Track);
+        HGDIOBJ trackOldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ trackOldBrush = SelectObject(dc, trackBrush);
+        int trackRadius = (layout.ScrollTrackRect.right - layout.ScrollTrackRect.left) / 2;
+        RoundRect(dc, layout.ScrollTrackRect.left, layout.ScrollTrackRect.top,
+            layout.ScrollTrackRect.right, layout.ScrollTrackRect.bottom, trackRadius, trackRadius);
+        SelectObject(dc, trackOldBrush);
+        SelectObject(dc, trackOldPen);
+        DeleteObject(trackBrush);
+
+        HBRUSH thumbBrush = CreateSolidBrush(thumbActive ? state->Palette.ThumbHover : state->Palette.Thumb);
+        HGDIOBJ thumbOldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ thumbOldBrush = SelectObject(dc, thumbBrush);
+        RoundRect(dc, layout.ScrollThumbRect.left, layout.ScrollThumbRect.top,
+            layout.ScrollThumbRect.right, layout.ScrollThumbRect.bottom, trackRadius, trackRadius);
+        SelectObject(dc, thumbOldBrush);
+        SelectObject(dc, thumbOldPen);
+        DeleteObject(thumbBrush);
+    }
+
+    // 启动状态提示条（底部居中浮层）
+    if (state->LaunchFeedbackActive && state->LaunchStatusText[0] != L'\0') {
+        int toastHeight = ScaleValue(state, 30);
+        SelectObject(dc, state->BodyFont);
+        SIZE textSize = { 0, 0 };
+        GetTextExtentPoint32W(dc, state->LaunchStatusText, lstrlenW(state->LaunchStatusText), &textSize);
+        int maxToastWidth = width - ScaleValue(state, 20);
+        int toastWidth = textSize.cx + ScaleValue(state, 30);
+        if (toastWidth > maxToastWidth) {
+            toastWidth = maxToastWidth;
+        }
+        RECT toast;
+        toast.left = (width - toastWidth) / 2;
+        toast.bottom = height - ScaleValue(state, 16);
+        toast.top = toast.bottom - toastHeight;
+        toast.right = toast.left + toastWidth;
+        COLORREF toastColor = state->LaunchStatusFailed
+            ? RGB(216, 44, 44) : state->Palette.AccentText;
+        HBRUSH toastBrush = CreateSolidBrush(toastColor);
+        HGDIOBJ toastOldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ toastOldBrush = SelectObject(dc, toastBrush);
+        RoundRect(dc, toast.left, toast.top, toast.right, toast.bottom, toastHeight, toastHeight);
+        SelectObject(dc, toastOldBrush);
+        SelectObject(dc, toastOldPen);
+        DeleteObject(toastBrush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, state->LaunchStatusText, -1, &toast, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // 标题栏按钮悬浮提示
+    if (state->TooltipVisible && (state->HoverKind == HoverAddButton || state->HoverKind == HoverPinButton)) {
+        const wchar_t* tipText = state->HoverKind == HoverAddButton
+            ? L"添加菜单"
+            : (state->Config.AutoHide ? L"锁定窗体（固定显示）" : L"取消锁定（恢复自动隐藏）");
+        RECT anchor = state->HoverKind == HoverAddButton ? layout.AddButtonRect : GetTitlePinButtonRect(state);
+        SelectObject(dc, state->CommandFont);
+        SIZE tipTextSize = { 0, 0 };
+        GetTextExtentPoint32W(dc, tipText, lstrlenW(tipText), &tipTextSize);
+        int tipPadX = ScaleValue(state, 10);
+        int tipHeight = ScaleValue(state, 26);
+        int tipWidth = tipTextSize.cx + tipPadX * 2;
+        int tipMargin = ScaleValue(state, 4);
+        if (tipWidth > width - tipMargin * 2) {
+            tipWidth = width - tipMargin * 2;
+        }
+        RECT tipRect;
+        tipRect.left = (anchor.left + anchor.right - tipWidth) / 2;
+        if (tipRect.left < tipMargin) {
+            tipRect.left = tipMargin;
+        }
+        if (tipRect.left + tipWidth > width - tipMargin) {
+            tipRect.left = width - tipMargin - tipWidth;
+        }
+        tipRect.top = titleHeight + ScaleValue(state, 6);
+        tipRect.bottom = tipRect.top + tipHeight;
+        tipRect.right = tipRect.left + tipWidth;
+        int tipDiameter = ScaleValue(state, 8);
+        HBRUSH tipBrush = CreateSolidBrush(RGB(40, 44, 52));
+        HPEN tipPen = CreatePen(PS_SOLID, 1, state->Palette.CardBorder);
+        HGDIOBJ tipOldPen = SelectObject(dc, tipPen);
+        HGDIOBJ tipOldBrush = SelectObject(dc, tipBrush);
+        RoundRect(dc, tipRect.left, tipRect.top, tipRect.right, tipRect.bottom, tipDiameter, tipDiameter);
+        SelectObject(dc, tipOldBrush);
+        SelectObject(dc, tipOldPen);
+        DeleteObject(tipPen);
+        DeleteObject(tipBrush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        DrawTextW(dc, tipText, -1, &tipRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    RestoreDC(dc, savedDc);
+
+    // 窗口外边框
+    if (state->Palette.WindowBorder != 0) {
+        HBRUSH borderBrush = CreateSolidBrush(state->Palette.WindowBorder);
+        RECT borderRect = { 0, 0, width, height };
+        FrameRect(dc, &borderRect, borderBrush);
+        DeleteObject(borderBrush);
+    }
+
+    if (dc != targetDc) {
+        BitBlt(targetDc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        if (oldBackBitmap != NULL) {
+            SelectObject(dc, oldBackBitmap);
+        }
+        if (backBuffer != NULL) {
+            DeleteObject(backBuffer);
+        }
+        DeleteDC(dc);
+    }
+    EndPaint(window, &paint);
+}
+
+// ---------------------------------------------------------------------------
+// 窗口过程
+// ---------------------------------------------------------------------------
+
+static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    WindowState* state = NULL;
+    if (message == WM_NCCREATE) {
+        CREATESTRUCTW* create = (CREATESTRUCTW*)lParam;
+        state = (WindowState*)create->lpCreateParams;
+        if (state != NULL) {
+            state->Window = window;
+            SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)state);
+        }
+    } else {
+        state = (WindowState*)GetWindowLongPtrW(window, GWLP_USERDATA);
+    }
+
+    if (state == NULL) {
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    if (state->TaskbarCreatedMessage != 0 && message == state->TaskbarCreatedMessage) {
+        state->TrayAdded = FALSE;
+        AddTrayIcon(state);
+        return 0;
+    }
+
+    switch (message) {
+    case WM_PAINT:
+        PaintWindow(state, window);
+        return 0;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_NCHITTEST: {
+        POINT point;
+        point.x = (int)(short)LOWORD(lParam);
+        point.y = (int)(short)HIWORD(lParam);
+        ScreenToClient(window, &point);
+        RECT addButton = GetTitleAddButtonRect(state);
+        if (PtInRect(&addButton, point)) {
+            return HTCLIENT; // “添加”文字响应鼠标点击
+        }
+        RECT pinButton = GetTitlePinButtonRect(state);
+        if (PtInRect(&pinButton, point)) {
+            return HTCLIENT; // 图钉按钮响应鼠标点击
+        }
+        int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+        if (point.y >= 0 && point.y < titleHeight) {
+            return HTCAPTION; // 拖动标题栏移动窗体
+        }
+        return HTCLIENT;
+    }
+
+    case WM_NCRBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_CONTEXTMENU:
+        ShowContextMenu(state);
+        return 0;
+
+    case WM_DROPFILES: {
+        HDROP drop = (HDROP)wParam;
+        if (state->ModalDialogOpen) {
+            DragFinish(drop);
+            return 0;
+        }
+        POINT dropPoint;
+        DragQueryPoint(drop, &dropPoint);
+        HandleDroppedFiles(state, drop, dropPoint);
+        DragFinish(drop);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        POINT point;
+        point.x = (int)(short)LOWORD(lParam);
+        point.y = (int)(short)HIWORD(lParam);
+        state->LastCategoryClick = -1;
+        HandleClientLeftClick(state, point);
+        return 0;
+    }
+
+    case WM_LBUTTONDBLCLK: {
+        POINT point;
+        point.x = (int)(short)LOWORD(lParam);
+        point.y = (int)(short)HIWORD(lParam);
+        MenuLayout layout;
+        ComputeMenuLayout(state, &layout);
+        for (int index = 0; index < layout.RowCount; index++) {
+            const MenuRowLayout* row = &layout.Rows[index];
+            if (row->Kind != MenuRowCategory) {
+                continue;
+            }
+            if (!PtInRect(&row->Rect, point) || !PtInRect(&row->ClipRect, point)) {
+                continue;
+            }
+            if (PtInRect(&row->DeleteRect, point)) {
+                return 0;
+            }
+            // 第一次点击已切换展开状态，这里静默还原后再打开重命名
+            if (state->LastCategoryClick == row->CategoryIndex) {
+                RevertLastCategoryToggle(state, row->CategoryIndex);
+            }
+            state->LastCategoryClick = -1;
+            HandleRenameCategory(state, row->CategoryIndex);
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+        if (state->ScrollDragging) {
+            state->ScrollDragging = FALSE;
+            if (GetCapture() == window) {
+                ReleaseCapture();
+            }
+            InvalidateRect(window, NULL, FALSE);
+            return 0;
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        if (state->ScrollDragging) {
+            state->ScrollDragging = FALSE;
+            InvalidateRect(window, NULL, FALSE);
+        }
+        return 0;
+
+    case WM_KEYDOWN: {
+        if (!state->ShouldShow) {
+            break;
+        }
+        int step = ScaleValue(state, BaseMenuRowHeight) + ScaleValue(state, BaseMenuRowGap);
+        MenuLayout layout;
+        ComputeMenuLayout(state, &layout);
+        switch (wParam) {
+        case VK_UP:
+            ScrollMenuBy(state, -step);
+            return 0;
+        case VK_DOWN:
+            ScrollMenuBy(state, step);
+            return 0;
+        case VK_PRIOR:
+            ScrollMenuBy(state, -layout.PageScroll);
+            return 0;
+        case VK_NEXT:
+            ScrollMenuBy(state, layout.PageScroll);
+            return 0;
+        case VK_HOME:
+            ScrollMenuBy(state, -layout.MaxScroll);
+            return 0;
+        case VK_END:
+            ScrollMenuBy(state, layout.MaxScroll);
+            return 0;
+        default:
+            break;
+        }
+        break;
+    }
+
+    case WM_MOUSEMOVE: {
+        POINT point;
+        point.x = (int)(short)LOWORD(lParam);
+        point.y = (int)(short)HIWORD(lParam);
+        if (state->ScrollDragging) {
+            UpdateScrollDrag(state, point.y);
+            KillTimer(window, TimerIdHideDelay);
+            return 0;
+        }
+        if (UpdateHoverState(state, point)) {
+            InvalidateRect(window, NULL, FALSE);
+        }
+        KillTimer(window, TimerIdHideDelay);
+        if (state->ShouldShow) {
+            StartTrackingMouse(state);
+        } else if (!state->IsDragging && !state->MenuOpen) {
+            ApplyVisibility(state, TRUE, TRUE);
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        state->TrackingMouse = FALSE;
+        KillTimer(window, TimerIdTooltip);
+        state->TooltipVisible = FALSE;
+        if (state->HoverKind != HoverNone) {
+            state->HoverKind = HoverNone;
+            state->HoverCategory = -1;
+            state->HoverShortcut = -1;
+            InvalidateRect(window, NULL, FALSE);
+        }
+        if (state->ShouldShow && state->Config.AutoHide && !state->IsDragging && !state->MenuOpen) {
+            UINT delay = state->Config.HideDelayMs > 0 ? (UINT)state->Config.HideDelayMs : 1;
+            SetTimer(window, TimerIdHideDelay, delay, NULL);
+        }
+        return 0;
+
+    case WM_MOUSEWHEEL: {
+        if (!state->ShouldShow || state->ScrollDragging) {
+            return 0;
+        }
+        int delta = (int)(short)HIWORD(wParam);
+        int lines = delta / WHEEL_DELTA;
+        if (lines == 0) {
+            lines = delta > 0 ? 1 : -1;
+        }
+        int step = ScaleValue(state, BaseMenuRowHeight) + ScaleValue(state, BaseMenuRowGap);
+        ScrollMenuBy(state, -lines * step);
+        return 0;
+    }
+
+    case WM_TIMER:
+        if (wParam == TimerIdAnimation) {
+            OnAnimationTimer(state);
+            return 0;
+        }
+        if (wParam == TimerIdHideDelay) {
+            KillTimer(window, TimerIdHideDelay);
+            if (state->ShouldShow && state->Config.AutoHide && !state->IsDragging && !state->MenuOpen &&
+                !IsCursorInsideWindow(window)) {
+                ApplyVisibility(state, FALSE, TRUE);
+            }
+            return 0;
+        }
+        if (wParam == TimerIdExpandAnimation) {
+            OnExpandTimer(state);
+            return 0;
+        }
+        if (wParam == TimerIdEdgeMonitor) {
+            OnEdgeMonitorTimer(state);
+            return 0;
+        }
+        if (wParam == TimerIdLaunchStatus) {
+            KillTimer(window, TimerIdLaunchStatus);
+            state->LaunchFeedbackActive = FALSE;
+            state->LaunchStatusText[0] = L'\0';
+            InvalidateRect(window, NULL, FALSE);
+            return 0;
+        }
+        if (wParam == TimerIdTooltip) {
+            KillTimer(window, TimerIdTooltip);
+            if (state->HoverKind == HoverAddButton || state->HoverKind == HoverPinButton) {
+                state->TooltipVisible = TRUE;
+                InvalidateRect(window, NULL, FALSE);
+            }
+            return 0;
+        }
+        break;
+
+    case WM_ENTERSIZEMOVE:
+        state->IsDragging = TRUE;
+        KillTimer(window, TimerIdHideDelay);
+        LoggerInfo(L"开始拖动窗体");
+        return 0;
+
+    case WM_EXITSIZEMOVE:
+        if (state->IsDragging) {
+            state->IsDragging = FALSE;
+            SnapToEdge(state);
+        }
+        return 0;
+
+    case TrayCallbackMessage:
+        HandleTrayClick(state, LOWORD(lParam));
+        return 0;
+
+    case LaunchResultMessage: {
+        LaunchRequest* request = (LaunchRequest*)lParam;
+        if (request == NULL) {
+            return 0;
+        }
+        INT_PTR result = request->Result;
+        int categoryIndex = request->CategoryIndex;
+        int shortcutIndex = request->ShortcutIndex;
+        wchar_t name[MenuNameCapacity];
+        wchar_t command[MenuPathCapacity];
+        StringCchCopyW(name, ARRAYSIZE(name), request->Name);
+        StringCchCopyW(command, ARRAYSIZE(command), request->Command);
+        HeapFree(GetProcessHeap(), 0, request);
+
+        wchar_t statusText[160];
+        if (result <= 32) {
+            StringCchPrintfW(statusText, ARRAYSIZE(statusText), L"启动失败：%ls", name);
+            ShowLaunchStatus(state, categoryIndex, shortcutIndex, TRUE, statusText);
+            LoggerError(L"启动快捷方式失败：%ls（命令：%ls，错误码：%d）", name, command, (int)result);
+            MessageBoxW(state->Window, L"无法启动该快捷方式，请检查命令是否正确。", L"抽屉菜单", MB_OK | MB_ICONWARNING);
+        } else {
+            StringCchPrintfW(statusText, ARRAYSIZE(statusText), L"已启动：%ls", name);
+            ShowLaunchStatus(state, categoryIndex, shortcutIndex, FALSE, statusText);
+            LoggerInfo(L"启动快捷方式：%ls（命令：%ls）", name, command);
+        }
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        state->Dpi = HIWORD(wParam);
+        if (state->Dpi == 0) {
+            state->Dpi = BaseDpi;
+        }
+        CreateWindowFonts(state);
+        RECT* suggested = (RECT*)lParam;
+        if (state->IsDragging && suggested != NULL) {
+            SetWindowPos(window, NULL, suggested->left, suggested->top,
+                suggested->right - suggested->left, suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            if (state->ShouldShow) {
+                state->DockMonitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            }
+            ApplyVisibility(state, state->ShouldShow, FALSE);
+        }
+        InvalidateRect(window, NULL, TRUE);
+        return 0;
+    }
+
+    case WM_DISPLAYCHANGE:
+        if (!state->IsDragging) {
+            if (state->ShouldShow) {
+                state->DockMonitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            }
+            ApplyVisibility(state, state->ShouldShow, FALSE);
+        } else {
+            InvalidateRect(window, NULL, TRUE);
+        }
+        return 0;
+
+    case WM_DESTROY:
+        LoggerInfo(L"主窗体销毁");
+        RemoveTrayIcon(state);
+        SaveWindowConfig(state);
+        SaveMenuConfig(state);
+        PostQuitMessage(0);
+        return 0;
+
+    case WM_NCDESTROY:
+        RemoveTrayIcon(state);
+        if (MouseWheelHook != NULL) {
+            UnhookWindowsHookEx(MouseWheelHook);
+            MouseWheelHook = NULL;
+        }
+        for (int index = 0; index < state->IconCacheCount; index++) {
+            if (state->IconCache[index].Icon != NULL) {
+                DestroyIcon(state->IconCache[index].Icon);
+            }
+        }
+        for (int index = 0; index < state->CategoryIconCacheCount; index++) {
+            if (state->CategoryIconCache[index].Icon != NULL) {
+                DestroyIcon(state->CategoryIconCache[index].Icon);
+            }
+        }
+        if (state->TitleFont != NULL) {
+            DeleteObject(state->TitleFont);
+        }
+        if (state->BodyFont != NULL) {
+            DeleteObject(state->BodyFont);
+        }
+        if (state->CommandFont != NULL) {
+            DeleteObject(state->CommandFont);
+        }
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        if (MainWindowState == state) {
+            MainWindowState = NULL;
+        }
+        HeapFree(GetProcessHeap(), 0, state);
+        return DefWindowProcW(window, message, wParam, lParam);
+
+    default:
+        break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+// ---------------------------------------------------------------------------
+// 对外接口
+// ---------------------------------------------------------------------------
+
+// Windows 11：为无边框窗体启用系统圆角（旧系统自动忽略）
+static void ApplyRoundedWindowCorner(HWND window)
+{
+    typedef HRESULT (WINAPI *DwmSetWindowAttributeFunction)(HWND, DWORD, LPCVOID, DWORD);
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (dwm == NULL) {
+        return;
+    }
+    FARPROC proc = GetProcAddress(dwm, "DwmSetWindowAttribute");
+    DwmSetWindowAttributeFunction setAttribute = NULL;
+    if (proc != NULL && sizeof(setAttribute) == sizeof(proc)) {
+        MoveMemory(&setAttribute, &proc, sizeof(setAttribute));
+    }
+    if (setAttribute != NULL) {
+        DWORD preference = 2; // DWMWCP_ROUND
+        setAttribute(window, 33, &preference, sizeof(preference)); // DWMWA_WINDOW_CORNER_PREFERENCE
+    }
+    FreeLibrary(dwm);
+}
+
+BOOL MainWindowCreate(HINSTANCE instance, const AppConfig* config)
+{
+    if (config == NULL) {
+        return FALSE;
+    }
+    if (MainWindowState != NULL) {
+        return TRUE;
+    }
+
+    WindowState* state = (WindowState*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WindowState));
+    if (state == NULL) {
+        return FALSE;
+    }
+    state->Instance = instance;
+    state->Config = *config;
+    ConfigClamp(&state->Config);
+    UpdateThemePalette(state);
+    state->Dpi = BaseDpi;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    state->ContextCategoryIndex = -1;
+    state->LastCategoryClick = -1;
+
+    wchar_t menuFile[MAX_PATH];
+    if (AppPathGetMenuFile(menuFile, ARRAYSIZE(menuFile))) {
+        MenuLoadResult menuResult = MenuStoreLoad(&state->Menu, menuFile);
+        if (menuResult == MenuLoadSuccess) {
+            LoggerInfo(L"已加载抽屉菜单：%ls（共 %d 个菜单）", menuFile, state->Menu.CategoryCount);
+        } else if (menuResult == MenuLoadMissing) {
+            MenuStoreSetDefaults(&state->Menu);
+            LoggerInfo(L"未找到抽屉菜单配置，使用默认菜单并写入：%ls", menuFile);
+            if (!MenuStoreSave(&state->Menu, menuFile)) {
+                LoggerError(L"默认抽屉菜单写入失败：%ls", menuFile);
+            }
+        } else {
+            LoggerError(L"抽屉菜单配置读取失败，保留原文件不覆盖，本次使用默认菜单：%ls", menuFile);
+            MenuStoreSetDefaults(&state->Menu);
+        }
+    } else {
+        MenuStoreSetDefaults(&state->Menu);
+    }
+
+    WNDCLASSEXW windowClass = { 0 };
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    windowClass.lpfnWndProc = MainWindowProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    windowClass.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    windowClass.lpszClassName = MainWindowClassName;
+    if (!RegisterClassExW(&windowClass)) {
+        if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            HeapFree(GetProcessHeap(), 0, state);
+            return FALSE;
+        }
+    }
+
+    state->TaskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, MainWindowClassName, L"LiuyTools", WS_POPUP,
+        0, 0, 100, 100, NULL, NULL, instance, state);
+    if (window == NULL) {
+        HeapFree(GetProcessHeap(), 0, state);
+        return FALSE;
+    }
+    MainWindowState = state;
+    ApplyRoundedWindowCorner(window);
+    DragAcceptFiles(window, TRUE); // 允许从资源管理器拖入文件创建快捷方式
+    if (MouseWheelHook == NULL) {
+        MouseWheelHook = SetWindowsHookExW(WH_MOUSE_LL, MouseWheelHookProc, GetModuleHandleW(NULL), 0);
+    }
+    state->DockMonitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+
+    state->Dpi = DpiSupportGetForWindow(window);
+    if (state->Dpi == 0) {
+        state->Dpi = BaseDpi;
+    }
+    CreateWindowFonts(state);
+    AddTrayIcon(state);
+
+    // 初始位置放在屏幕边缘外，首次显示时从边缘滑出
+    RECT initialRect = ComputePanelRect(state, FALSE);
+    SetWindowRect(window, &initialRect);
+    state->ShouldShow = FALSE;
+
+    LoggerInfo(L"主窗体已创建（停靠=%ls，面板厚度=%d，自动隐藏=%ls，界面风格=%ls，菜单=%d 个）",
+        GetEdgeDisplayName(state->Config.Edge), state->Config.PanelSize,
+        state->Config.AutoHide ? L"开启" : L"关闭", ConfigThemeToText(state->Config.Theme),
+        state->Menu.CategoryCount);
+
+    return TRUE;
+}
+
+void MainWindowShow(void)
+{
+    if (MainWindowState == NULL || MainWindowState->Window == NULL) {
+        return;
+    }
+    ShowWindow(MainWindowState->Window, SW_SHOWNOACTIVATE);
+    // 从屏幕边缘外滑入到停靠位置
+    ApplyVisibility(MainWindowState, TRUE, TRUE);
+}
+
+void MainWindowDestroy(void)
+{
+    if (MainWindowState != NULL && MainWindowState->Window != NULL) {
+        DestroyWindow(MainWindowState->Window);
+    }
+}
+
+HWND MainWindowGetHandle(void)
+{
+    return MainWindowState != NULL ? MainWindowState->Window : NULL;
+}
