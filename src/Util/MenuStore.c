@@ -159,6 +159,43 @@ BOOL MenuStoreRemoveShortcut(MenuStore* store, int categoryIndex, int shortcutIn
     return TRUE;
 }
 
+BOOL MenuStoreMoveShortcut(MenuStore* store, int fromCategory, int fromShortcut, int toCategory, int toIndex)
+{
+    if (store == NULL ||
+        fromCategory < 0 || fromCategory >= store->CategoryCount ||
+        toCategory < 0 || toCategory >= store->CategoryCount) {
+        return FALSE;
+    }
+    MenuCategory* source = &store->Categories[fromCategory];
+    MenuCategory* destination = &store->Categories[toCategory];
+    if (fromShortcut < 0 || fromShortcut >= source->ShortcutCount) {
+        return FALSE;
+    }
+    if (fromCategory != toCategory && destination->ShortcutCount >= MaxMenuShortcuts) {
+        return FALSE;
+    }
+
+    ShortcutItem item = source->Shortcuts[fromShortcut];
+    for (int current = fromShortcut; current < source->ShortcutCount - 1; current++) {
+        source->Shortcuts[current] = source->Shortcuts[current + 1];
+    }
+    source->ShortcutCount--;
+    ZeroMemory(&source->Shortcuts[source->ShortcutCount], sizeof(ShortcutItem));
+
+    if (toIndex < 0) {
+        toIndex = 0;
+    }
+    if (toIndex > destination->ShortcutCount) {
+        toIndex = destination->ShortcutCount;
+    }
+    for (int current = destination->ShortcutCount; current > toIndex; current--) {
+        destination->Shortcuts[current] = destination->Shortcuts[current - 1];
+    }
+    destination->Shortcuts[toIndex] = item;
+    destination->ShortcutCount++;
+    return TRUE;
+}
+
 typedef struct WideBuffer {
     wchar_t* Data;
     int Length;
@@ -491,7 +528,9 @@ BOOL MenuStoreSave(const MenuStore* store, const wchar_t* filePath)
 
     DWORD totalBytes = (DWORD)(utf8Length + 3);
 
-    // 原子写入：先写临时文件并刷盘，再替换目标文件
+    // 原子写入：先写临时文件，再替换目标文件。
+    // 不强制 FlushFileBuffers / MOVEFILE_WRITE_THROUGH：拖动排序松手即保存，
+    // 同步等待磁盘刷写会在慢盘或安全软件扫描时造成明显卡顿，交给系统写回缓存即可。
     wchar_t tempPath[MAX_PATH * 2];
     if (FAILED(StringCchPrintfW(tempPath, ARRAYSIZE(tempPath), L"%ls.tmp", filePath))) {
         HeapFree(GetProcessHeap(), 0, utf8);
@@ -503,9 +542,6 @@ BOOL MenuStoreSave(const MenuStore* store, const wchar_t* filePath)
     if (file != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
         writtenOk = WriteFile(file, utf8, totalBytes, &written, NULL) && written == totalBytes;
-        if (writtenOk) {
-            FlushFileBuffers(file);
-        }
         CloseHandle(file);
     }
     HeapFree(GetProcessHeap(), 0, utf8);
@@ -513,7 +549,7 @@ BOOL MenuStoreSave(const MenuStore* store, const wchar_t* filePath)
         DeleteFileW(tempPath);
         return FALSE;
     }
-    if (!MoveFileExW(tempPath, filePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tempPath, filePath, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tempPath);
         return FALSE;
     }

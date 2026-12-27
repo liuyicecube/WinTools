@@ -53,7 +53,7 @@ src/
   - 标题栏（拖动、图钉按钮、添加按钮）、菜单卡片列表、快捷方式行、抽屉把手均由 GDI 自绘
   - 负责菜单展开状态、悬停状态、鼠标追踪、右键菜单、拖放目标的处理
   - 加载时调用 `MenuStoreLoad()` 读取 `Menu.ini`；每次界面修改后调用 `MenuStoreSave()` 保存
-  - 启动快捷方式时在后台线程调用 `ShellExecuteW`，避免慢程序阻塞界面；并缓存快捷方式的 Shell 图标
+  - 启动快捷方式时在后台线程调用 `ShellExecuteW`，避免慢程序阻塞界面；快捷方式与一级菜单的自定义图标由后台线程池异步提取并预加载（`.exe/.dll/.ico` 等直接读取图标资源，`.lnk` 经 `IShellLinkW` 解析，其余按扩展名取默认图标，避免调用可能阻塞的 Shell 图标服务）；绘制时只读缓存，未就绪先绘制首字徽标，完成后通过 `IconLoadedMessage` 回填并刷新
   - 菜单 / 快捷方式的数量上限检查与删除确认提示
 - **`SettingsWindow.c/.h`** — 设置窗体
   - 模态窗口，包含「界面」「设置」两个选项卡
@@ -70,7 +70,7 @@ src/
 | --- | --- |
 | `AppPath` | 通过 `GetModuleFileNameW` 解析程序目录，拼接 `Config`、`Config\Config.ini`、`Config\Menu.ini`、`Log` 子路径；确保目录存在 |
 | `ConfigStore` | `AppConfig` 结构体定义；`Config.ini` 的加载 / 保存 / 默认值 / 范围钳制（`ConfigClamp`）；枚举与文本互转 |
-| `MenuStore` | `MenuStore`（一级菜单 + 二级快捷方式）的数据结构与增删改；`Menu.ini` 的加载 / 保存；输入清理（移除 `\|` 与换行） |
+| `MenuStore` | `MenuStore`（一级菜单 + 二级快捷方式）的数据结构与增删改（含 `MenuStoreMoveShortcut` 拖动排序 / 跨分类移动）；`Menu.ini` 的加载 / 保存；输入清理（移除 `\|` 与换行） |
 | `SystemIntegration` | 读写 `HKCU\...\CurrentVersion\Run` 下的 `LiuyTools` 值；用 `IShellLinkW` 创建 / 删除桌面 `LiuyTools.lnk` |
 | `ThemePalette` | 根据 `Theme` 与 `AccentColor` 生成主窗体、对话框共用的完整调色板；`ThemeMixColor` 按比例混色 |
 | `DpiSupport` | 动态加载 `SetProcessDpiAwarenessContext`（Per-Monitor V2，Win10 1703+），失败则回退 `SetProcessDPIAware`；`GetDpiForWindow` 获取窗口 DPI，旧系统回退 `GetDeviceCaps` |

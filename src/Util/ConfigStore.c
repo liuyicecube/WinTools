@@ -305,7 +305,9 @@ BOOL ConfigSave(const AppConfig* config, const wchar_t* filePath)
     WideCharToMultiByte(CP_UTF8, 0, content, -1, utf8, utf8Length, NULL, NULL);
     DWORD byteCount = (DWORD)(utf8Length - 1);
 
-    // 原子写入：先写临时文件，再替换目标文件
+    // 原子写入：先写临时文件，再替换目标文件。
+    // 不强制 FlushFileBuffers / MOVEFILE_WRITE_THROUGH：退出或修改设置时保存配置，
+    // 同步等待磁盘刷写会在慢盘或安全软件扫描时造成卡顿，交给系统写回缓存即可。
     wchar_t tempPath[MAX_PATH * 2];
     if (FAILED(StringCchPrintfW(tempPath, ARRAYSIZE(tempPath), L"%ls.tmp", filePath))) {
         return FALSE;
@@ -317,15 +319,12 @@ BOOL ConfigSave(const AppConfig* config, const wchar_t* filePath)
     }
     DWORD written = 0;
     BOOL writeOk = WriteFile(file, utf8, byteCount, &written, NULL) && written == byteCount;
-    if (writeOk) {
-        FlushFileBuffers(file);
-    }
     CloseHandle(file);
     if (!writeOk) {
         DeleteFileW(tempPath);
         return FALSE;
     }
-    if (!MoveFileExW(tempPath, filePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(tempPath, filePath, MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tempPath);
         return FALSE;
     }

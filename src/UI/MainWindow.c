@@ -2,6 +2,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <objbase.h>
+#include <shlobj.h>
 #include <strsafe.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -49,8 +50,15 @@ enum {
     BaseEdgeTriggerSize = 2,          // 屏幕边缘触发区的半宽（逻辑像素）
     EdgeMonitorIntervalMs = 80,       // 隐藏状态下检测鼠标是否触边的间隔
     AnimationTimerIntervalMs = 12,
+    DragAutoScrollMargin = 28,        // 拖动排序时靠近列表上下边缘自动滚动的感应区
+    DragAutoScrollStep = 20,          // 每次自动滚动的距离
+    DragScrollIntervalMs = 30,
+    DragRepaintIntervalMs = 15,       // 拖动时重绘节流间隔（约 60 帧/秒）
+    BaseDragIndicatorPen = 2,
     MaxVisibleMenuRows = 128,
-    MenuIconCacheSize = 128
+    // 图标缓存需能容纳菜单中全部条目，避免滚动/拖动时反复淘汰重载
+    MenuIconCacheSize = MaxMenuCategories * MaxMenuShortcuts,
+    CategoryIconCacheSize = MaxMenuCategories
 };
 
 enum {
@@ -60,8 +68,12 @@ enum {
     TimerIdEdgeMonitor = 4,
     TimerIdLaunchStatus = 5,
     TimerIdTooltip = 6,
+    TimerIdDragScroll = 7,
+    TimerIdDragRepaint = 8,
     TrayCallbackMessage = WM_APP + 1,
     LaunchResultMessage = WM_APP + 2,
+    ActivateInstanceMessage = WM_APP + 3,  // 重复启动时由新实例通知旧实例呼出窗体
+    IconLoadedMessage = WM_APP + 4,        // 后台线程完成图标提取后通知界面线程
     TrayIconId = 1,
     MenuCommandDockLeft = 1001,
     MenuCommandDockRight = 1002,
@@ -132,18 +144,22 @@ typedef struct ShortcutIconCacheEntry {
     wchar_t Command[MenuPathCapacity];
     HICON Icon;
     ULONGLONG LastUseTick;
+    UINT Hash;          // Command 的哈希，绘制时先比较哈希再比较字符串
+    BOOL Ready;         // FALSE = 已请求，后台线程正在提取图标
 } ShortcutIconCacheEntry;
 
 // 为图标缓存分配槽位：缓存满时淘汰最久未使用的项
-static ShortcutIconCacheEntry* AllocateIconCacheEntry(ShortcutIconCacheEntry* cache, int* count, ULONGLONG now)
+static ShortcutIconCacheEntry* AllocateIconCacheEntry(ShortcutIconCacheEntry* cache, int* count, int capacity, ULONGLONG now)
 {
-    if (*count < MenuIconCacheSize) {
+    if (*count < capacity) {
         ShortcutIconCacheEntry* entry = &cache[(*count)++];
         entry->LastUseTick = now;
+        entry->Hash = 0;
+        entry->Ready = FALSE;
         return entry;
     }
     int oldest = 0;
-    for (int index = 1; index < MenuIconCacheSize; index++) {
+    for (int index = 1; index < capacity; index++) {
         if (cache[index].LastUseTick < cache[oldest].LastUseTick) {
             oldest = index;
         }
@@ -154,7 +170,444 @@ static ShortcutIconCacheEntry* AllocateIconCacheEntry(ShortcutIconCacheEntry* ca
     }
     cache[oldest].Command[0] = L'\0';
     cache[oldest].LastUseTick = now;
+    cache[oldest].Hash = 0;
+    cache[oldest].Ready = FALSE;
     return &cache[oldest];
+}
+
+// ---------------------------------------------------------------------------
+// 后台图标加载器
+// Shell 图标提取（SHGetFileInfoW / LoadImageW）可能很慢甚至阻塞（如 .lnk 指向
+// 网络位置或慢速磁盘）。此前在 WM_PAINT 中同步调用，导致启动读取菜单和拖动排序
+// 重绘时界面卡死；现在统一交给后台线程提取，完成后通过 IconLoadedMessage 回填缓存。
+// ---------------------------------------------------------------------------
+
+enum {
+    IconLoadShortcut = 0,
+    IconLoadCategory = 1,
+    IconLoaderWorkerCount = 4  // 多个工作线程：个别图标提取卡住时不阻塞其余图标
+};
+
+typedef struct IconLoadRequest {
+    struct IconLoadRequest* Next;
+    int Kind;
+    wchar_t Key[MenuPathCapacity];
+} IconLoadRequest;
+
+typedef struct IconLoadResult {
+    int Kind;
+    HICON Icon;
+    wchar_t Key[MenuPathCapacity];
+} IconLoadResult;
+
+static CRITICAL_SECTION IconLoaderLock;
+static BOOL IconLoaderLockReady;
+static BOOL IconLoaderStarted;
+static HANDLE IconLoaderWakeEvent;
+static HANDLE IconLoaderStopEvent;
+static HWND IconLoaderWindow;
+static IconLoadRequest* IconLoaderHead;
+static IconLoadRequest* IconLoaderTail;
+static BOOL IconLoaderStopping;
+
+static UINT HashIconKey(const wchar_t* key)
+{
+    UINT hash = 2166136261u; // FNV-1a
+    if (key != NULL) {
+        for (const wchar_t* character = key; *character != L'\0'; character++) {
+            hash ^= (UINT)*character;
+            hash *= 16777619u;
+        }
+    }
+    return hash;
+}
+
+// 取路径中文件名部分的扩展名（含 '.'），没有则返回 NULL
+static const wchar_t* GetPathExtension(const wchar_t* path)
+{
+    if (path == NULL) {
+        return NULL;
+    }
+    const wchar_t* lastDot = NULL;
+    for (const wchar_t* character = path; *character != L'\0'; character++) {
+        if (*character == L'\\' || *character == L'/') {
+            lastDot = NULL;
+        } else if (*character == L'.') {
+            lastDot = character;
+        }
+    }
+    return lastDot;
+}
+
+// 规范化命令路径：展开环境变量、去掉首尾空白与引号；不带引号且带参数时截取可执行文件部分
+static void NormalizeCommandPath(const wchar_t* command, wchar_t* output, int capacity)
+{
+    if (output == NULL || capacity <= 0) {
+        return;
+    }
+    output[0] = L'\0';
+    if (command == NULL) {
+        return;
+    }
+    const wchar_t* start = command;
+    while (*start == L' ' || *start == L'\t') {
+        start++;
+    }
+    wchar_t expanded[MenuPathCapacity];
+    DWORD expandedLength = ExpandEnvironmentStringsW(start, expanded, ARRAYSIZE(expanded));
+    const wchar_t* text = (expandedLength > 0 && expandedLength <= ARRAYSIZE(expanded)) ? expanded : start;
+    while (*text == L' ' || *text == L'\t') {
+        text++;
+    }
+
+    if (text[0] == L'"') {
+        text++;
+        int length = 0;
+        while (*text != L'\0' && *text != L'"' && length < capacity - 1) {
+            output[length++] = *text++;
+        }
+        output[length] = L'\0';
+        return;
+    }
+
+    int length = lstrlenW(text);
+    while (length > 0 && (text[length - 1] == L' ' || text[length - 1] == L'\t')) {
+        length--;
+    }
+    if (length > capacity - 1) {
+        length = capacity - 1;
+    }
+    memcpy(output, text, (size_t)length * sizeof(wchar_t));
+    output[length] = L'\0';
+
+    if (GetFileAttributesW(output) == INVALID_FILE_ATTRIBUTES) {
+        // 形如 C:\App\app.exe -tray：从后向前在空白处尝试截取存在的路径（限制尝试次数）
+        int attempts = 0;
+        for (int cut = length - 1; cut > 0 && attempts < 8; cut--) {
+            if (output[cut] != L' ' && output[cut] != L'\t') {
+                continue;
+            }
+            attempts++;
+            wchar_t candidate[MenuPathCapacity];
+            memcpy(candidate, output, (size_t)cut * sizeof(wchar_t));
+            candidate[cut] = L'\0';
+            if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES) {
+                StringCchCopyW(output, capacity, candidate);
+                return;
+            }
+        }
+    }
+}
+
+static HICON LoadStockIcon(SHSTOCKICONID id)
+{
+    SHSTOCKICONINFO info;
+    ZeroMemory(&info, sizeof(info));
+    info.cbSize = sizeof(info);
+    if (SUCCEEDED(SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &info)) && info.hIcon != NULL) {
+        return info.hIcon;
+    }
+    return NULL;
+}
+
+static HICON LoadExecutableIcon(const wchar_t* path, int iconIndex)
+{
+    HICON largeIcon = NULL;
+    UINT extracted = ExtractIconExW(path, iconIndex, &largeIcon, NULL, 1);
+    if (extracted > 0 && largeIcon != NULL) {
+        return largeIcon;
+    }
+    return NULL;
+}
+
+static HICON LoadPathIconBlocking(const wchar_t* path, int depth);
+
+// 解析 .lnk 的图标位置 / 目标并直接提取图标，不调用可能卡死的 Shell 图标服务
+static HICON LoadShortcutFileIcon(const wchar_t* lnkPath, int depth)
+{
+    IShellLinkW* shellLink = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void**)&shellLink)) ||
+        shellLink == NULL) {
+        return NULL;
+    }
+    HICON icon = NULL;
+    IPersistFile* persistFile = NULL;
+    if (SUCCEEDED(shellLink->lpVtbl->QueryInterface(shellLink, &IID_IPersistFile, (void**)&persistFile)) &&
+        persistFile != NULL) {
+        if (SUCCEEDED(persistFile->lpVtbl->Load(persistFile, lnkPath, STGM_READ))) {
+            wchar_t iconLocation[MAX_PATH * 2];
+            int iconIndex = 0;
+            if (SUCCEEDED(shellLink->lpVtbl->GetIconLocation(shellLink, iconLocation, ARRAYSIZE(iconLocation), &iconIndex)) &&
+                iconLocation[0] != L'\0') {
+                wchar_t expanded[MAX_PATH * 2];
+                DWORD expandedLength = ExpandEnvironmentStringsW(iconLocation, expanded, ARRAYSIZE(expanded));
+                const wchar_t* location = (expandedLength > 0 && expandedLength <= ARRAYSIZE(expanded)) ? expanded : iconLocation;
+                const wchar_t* locationExtension = GetPathExtension(location);
+                if (locationExtension != NULL && lstrcmpiW(locationExtension, L".ico") == 0) {
+                    icon = (HICON)LoadImageW(NULL, location, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+                }
+                if (icon == NULL) {
+                    icon = LoadExecutableIcon(location, iconIndex);
+                }
+                if (icon == NULL && iconIndex != 0) {
+                    icon = LoadExecutableIcon(location, 0);
+                }
+            }
+            if (icon == NULL && depth < 3) {
+                wchar_t target[MAX_PATH * 2];
+                if (SUCCEEDED(shellLink->lpVtbl->GetPath(shellLink, target, ARRAYSIZE(target), NULL, 0)) && target[0] != L'\0') {
+                    icon = LoadPathIconBlocking(target, depth + 1);
+                }
+            }
+        }
+        persistFile->lpVtbl->Release(persistFile);
+    }
+    shellLink->lpVtbl->Release(shellLink);
+    return icon;
+}
+
+// 直接从文件资源提取图标（.exe/.dll/.cpl/.scr/.ico/.lnk）；其余类型只按扩展名取系统默认图标
+static HICON LoadPathIconBlocking(const wchar_t* path, int depth)
+{
+    if (path == NULL || path[0] == L'\0' || depth > 3) {
+        return NULL;
+    }
+    // UNC 路径不访问文件属性（不可达共享会阻塞很久），直接按扩展名取默认图标
+    BOOL isUncPath = path[0] == L'\\' && path[1] == L'\\';
+    DWORD attributes = isUncPath ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        HICON folderIcon = LoadStockIcon(SIID_FOLDER);
+        if (folderIcon != NULL) {
+            return folderIcon;
+        }
+    }
+
+    const wchar_t* extension = GetPathExtension(path);
+    if (extension != NULL && attributes != INVALID_FILE_ATTRIBUTES) {
+        if (lstrcmpiW(extension, L".ico") == 0) {
+            HICON icon = (HICON)LoadImageW(NULL, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
+            if (icon != NULL) {
+                return icon;
+            }
+        } else if (lstrcmpiW(extension, L".lnk") == 0) {
+            HICON icon = LoadShortcutFileIcon(path, depth);
+            if (icon != NULL) {
+                return icon;
+            }
+        } else if (lstrcmpiW(extension, L".exe") == 0 || lstrcmpiW(extension, L".dll") == 0 ||
+                   lstrcmpiW(extension, L".cpl") == 0 || lstrcmpiW(extension, L".scr") == 0 ||
+                   lstrcmpiW(extension, L".ocx") == 0) {
+            HICON icon = LoadExecutableIcon(path, 0);
+            if (icon != NULL) {
+                return icon;
+            }
+        }
+    }
+
+    // 通用默认图标：按扩展名取系统图标。注意：即使带 SHGFI_USEFILEATTRIBUTES，
+    // 传入 UNC 路径仍会触发网络访问而阻塞，因此 UNC 路径改用仅含扩展名的本地占位名查询。
+    wchar_t syntheticPath[MAX_PATH];
+    const wchar_t* shellQueryPath = path;
+    if (isUncPath) {
+        StringCchCopyW(syntheticPath, ARRAYSIZE(syntheticPath), L"file");
+        if (extension != NULL) {
+            StringCchCatW(syntheticPath, ARRAYSIZE(syntheticPath), extension);
+        }
+        shellQueryPath = syntheticPath;
+    }
+    SHFILEINFOW fileInfo;
+    ZeroMemory(&fileInfo, sizeof(fileInfo));
+    DWORD fileAttribute = (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    if (SHGetFileInfoW(shellQueryPath, fileAttribute, &fileInfo, sizeof(fileInfo),
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) != 0 && fileInfo.hIcon != NULL) {
+        return fileInfo.hIcon;
+    }
+    if (extension != NULL && (lstrcmpiW(extension, L".exe") == 0 || lstrcmpiW(extension, L".lnk") == 0)) {
+        return LoadStockIcon(SIID_APPLICATION);
+    }
+    return LoadStockIcon(SIID_DOCNOASSOC);
+}
+
+static HICON LoadShortcutIconBlocking(const wchar_t* command)
+{
+    if (command == NULL || command[0] == L'\0' || wcsstr(command, L"://") != NULL) {
+        return NULL;
+    }
+    wchar_t target[MenuPathCapacity];
+    NormalizeCommandPath(command, target, ARRAYSIZE(target));
+    if (target[0] == L'\0') {
+        return NULL;
+    }
+    BOOL hasPathPart = wcschr(target, L'\\') != NULL || wcschr(target, L'/') != NULL || wcschr(target, L':') != NULL;
+    if (!hasPathPart) {
+        wchar_t resolvedPath[MAX_PATH];
+        DWORD found = SearchPathW(NULL, target, NULL, ARRAYSIZE(resolvedPath), resolvedPath, NULL);
+        if (found <= 0 || found >= ARRAYSIZE(resolvedPath)) {
+            return NULL;
+        }
+        StringCchCopyW(target, ARRAYSIZE(target), resolvedPath);
+    }
+    return LoadPathIconBlocking(target, 0);
+}
+
+static HICON LoadCategoryIconBlocking(const wchar_t* iconPath)
+{
+    if (iconPath == NULL || iconPath[0] == L'\0') {
+        return NULL;
+    }
+    wchar_t path[MenuPathCapacity];
+    NormalizeCommandPath(iconPath, path, ARRAYSIZE(path));
+    if (path[0] == L'\0') {
+        return NULL;
+    }
+    if (path[0] == L'\\' && path[1] == L'\\') {
+        return LoadPathIconBlocking(path, 0);
+    }
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        return NULL; // 图标文件不存在：回退为首字图标
+    }
+    return LoadPathIconBlocking(path, 0);
+}
+
+static DWORD WINAPI IconLoaderThreadProc(LPVOID parameter)
+{
+    (void)parameter;
+    BOOL comInitialized = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    for (;;) {
+        HANDLE waits[2] = { IconLoaderStopEvent, IconLoaderWakeEvent };
+        DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (wait != WAIT_OBJECT_0 + 1) {
+            break; // 收到停止事件（或等待失败）
+        }
+
+        EnterCriticalSection(&IconLoaderLock);
+        IconLoadRequest* request = IconLoaderHead;
+        if (request != NULL) {
+            IconLoaderHead = request->Next;
+            if (IconLoaderHead == NULL) {
+                IconLoaderTail = NULL;
+            } else {
+                SetEvent(IconLoaderWakeEvent); // 队列还有任务：唤醒其它工作线程并行处理
+            }
+        }
+        BOOL stopping = IconLoaderStopping;
+        LeaveCriticalSection(&IconLoaderLock);
+        if (request == NULL) {
+            continue;
+        }
+        if (stopping) {
+            HeapFree(GetProcessHeap(), 0, request);
+            break;
+        }
+
+        HICON icon = request->Kind == IconLoadShortcut
+            ? LoadShortcutIconBlocking(request->Key)
+            : LoadCategoryIconBlocking(request->Key);
+        int kind = request->Kind;
+        wchar_t key[MenuPathCapacity];
+        StringCchCopyW(key, ARRAYSIZE(key), request->Key);
+        HeapFree(GetProcessHeap(), 0, request);
+
+        IconLoadResult* result = (IconLoadResult*)HeapAlloc(GetProcessHeap(), 0, sizeof(*result));
+        BOOL delivered = FALSE;
+        if (result != NULL) {
+            result->Kind = kind;
+            result->Icon = icon;
+            StringCchCopyW(result->Key, ARRAYSIZE(result->Key), key);
+            EnterCriticalSection(&IconLoaderLock);
+            if (IconLoaderWindow != NULL && !IconLoaderStopping) {
+                delivered = PostMessageW(IconLoaderWindow, IconLoadedMessage, 0, (LPARAM)result);
+            }
+            LeaveCriticalSection(&IconLoaderLock);
+            if (!delivered) {
+                HeapFree(GetProcessHeap(), 0, result);
+                result = NULL;
+            }
+        }
+        if (!delivered && icon != NULL) {
+            DestroyIcon(icon);
+        }
+    }
+    if (comInitialized) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+static void IconLoaderEnsureStarted(HWND window)
+{
+    if (!IconLoaderLockReady) {
+        InitializeCriticalSection(&IconLoaderLock);
+        IconLoaderLockReady = TRUE;
+    }
+    EnterCriticalSection(&IconLoaderLock);
+    IconLoaderStopping = FALSE;
+    IconLoaderWindow = window;
+    LeaveCriticalSection(&IconLoaderLock);
+    if (IconLoaderStopEvent == NULL) {
+        IconLoaderStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    }
+    if (IconLoaderWakeEvent == NULL) {
+        IconLoaderWakeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    }
+    if (!IconLoaderStarted && IconLoaderStopEvent != NULL && IconLoaderWakeEvent != NULL) {
+        for (int index = 0; index < IconLoaderWorkerCount; index++) {
+            HANDLE worker = CreateThread(NULL, 0, IconLoaderThreadProc, NULL, 0, NULL);
+            if (worker != NULL) {
+                CloseHandle(worker); // 不等待线程结束，句柄无需保留
+                IconLoaderStarted = TRUE;
+            }
+        }
+    }
+}
+
+static void IconLoaderShutdown(void)
+{
+    if (!IconLoaderLockReady) {
+        return;
+    }
+    EnterCriticalSection(&IconLoaderLock);
+    IconLoaderStopping = TRUE;
+    IconLoaderWindow = NULL;
+    IconLoadRequest* pending = IconLoaderHead;
+    IconLoaderHead = NULL;
+    IconLoaderTail = NULL;
+    LeaveCriticalSection(&IconLoaderLock);
+    while (pending != NULL) {
+        IconLoadRequest* next = pending->Next;
+        HeapFree(GetProcessHeap(), 0, pending);
+        pending = next;
+    }
+    if (IconLoaderStopEvent != NULL) {
+        SetEvent(IconLoaderStopEvent);
+    }
+}
+
+static void RequestIconLoad(int kind, const wchar_t* key)
+{
+    if (!IconLoaderLockReady || IconLoaderStopping || !IconLoaderStarted ||
+        key == NULL || key[0] == L'\0') {
+        return;
+    }
+    IconLoadRequest* request = (IconLoadRequest*)HeapAlloc(GetProcessHeap(), 0, sizeof(*request));
+    if (request == NULL) {
+        return;
+    }
+    request->Next = NULL;
+    request->Kind = kind;
+    StringCchCopyW(request->Key, ARRAYSIZE(request->Key), key);
+    EnterCriticalSection(&IconLoaderLock);
+    if (IconLoaderTail != NULL) {
+        IconLoaderTail->Next = request;
+    } else {
+        IconLoaderHead = request;
+    }
+    IconLoaderTail = request;
+    LeaveCriticalSection(&IconLoaderLock);
+    if (IconLoaderWakeEvent != NULL) {
+        SetEvent(IconLoaderWakeEvent);
+    }
 }
 
 
@@ -178,7 +631,7 @@ typedef struct WindowState {
     CategoryViewState CategoryViews[MaxMenuCategories];
     ShortcutIconCacheEntry IconCache[MenuIconCacheSize];
     int IconCacheCount;
-    ShortcutIconCacheEntry CategoryIconCache[MenuIconCacheSize];
+    ShortcutIconCacheEntry CategoryIconCache[CategoryIconCacheSize];
     int CategoryIconCacheCount;
     int ContextCategoryIndex;
     HFONT TitleFont;
@@ -222,6 +675,39 @@ typedef struct WindowState {
     BOOL ScrollDragging;
     int ScrollDragStartY;
     int ScrollDragStartScroll;
+
+    // 快捷方式拖动排序
+    BOOL PointerDownActive;      // 左键已按在快捷方式上，尚未超过拖动阈值
+    int PointerCategory;
+    int PointerShortcut;
+    POINT PointerDownPoint;      // 按下时的客户区坐标
+    RECT PointerDownTileRect;    // 按下时该图标的矩形（客户区坐标）
+    BOOL ShortcutDragActive;     // 正在拖动快捷方式
+    int DragCategory;            // 源分类
+    int DragShortcut;            // 源快捷方式下标
+    POINT DragGrabOffset;        // 鼠标相对被拖动图标左上角的偏移
+    SIZE DragTileSize;
+    POINT DragCursor;            // 当前鼠标客户区坐标
+    BOOL DragTargetValid;
+    BOOL DragTargetOnHeader;     // 目标为其它分类的标题行（追加到该分类末尾）
+    int DragTargetCategory;
+    int DragTargetSlot;          // 插入指示所在的网格槽位（ShortcutCount 表示“＋ 添加”槽）
+    int DragTargetIndex;         // 移动完成后的最终下标
+    int DragScrollDirection;     // -1 向上、1 向下、0 不滚动
+    BOOL DragScrollTimerActive;
+    ULONGLONG DragLastRepaintTick;  // 拖动重绘节流：上一次立即重绘的时间
+    BOOL DragRepaintTimerActive;
+
+    // 持久化双缓冲：避免每帧重建兼容位图
+    HDC BackBufferDc;
+    HBITMAP BackBufferBitmap;
+    HGDIOBJ BackBufferOldBitmap;
+    int BackBufferWidth;
+    int BackBufferHeight;
+
+    // 未落盘的修改标记：退出时仅在确有未保存修改时才写文件
+    BOOL WindowConfigDirty;
+    BOOL MenuConfigDirty;
 } WindowState;
 
 static WindowState* MainWindowState;
@@ -251,6 +737,19 @@ static LRESULT CALLBACK MouseWheelHookProc(int code, WPARAM wParam, LPARAM lPara
 static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 static void ClampMenuScroll(WindowState* state);
 static void ToggleAutoHide(WindowState* state);
+static BOOL UpdateHoverState(WindowState* state, POINT point);
+static void LaunchShortcut(WindowState* state, int categoryIndex, int shortcutIndex);
+static void BeginShortcutPointer(WindowState* state, int categoryIndex, int shortcutIndex, POINT point, const RECT* tileRect);
+static void UpdateShortcutPointerMove(WindowState* state, POINT point);
+static BOOL FinishShortcutPointerUp(WindowState* state);
+static void CancelShortcutDrag(WindowState* state);
+static void PaintShortcutDragOverlay(WindowState* state, HDC dc, int width, int height, const MenuLayout* layout);
+
+// 快捷方式按下 / 拖动期间暂停悬停、滚轮与自动收起
+static BOOL IsShortcutPointerBusy(const WindowState* state)
+{
+    return state != NULL && (state->PointerDownActive || state->ShortcutDragActive);
+}
 
 // ---------------------------------------------------------------------------
 // 基础辅助函数
@@ -449,26 +948,30 @@ static BOOL IsCursorInsideWindow(HWND window)
     return PtInRect(&rect, cursor);
 }
 
-static void SaveWindowConfig(const WindowState* state)
+static void SaveWindowConfig(WindowState* state)
 {
+    state->WindowConfigDirty = TRUE; // 写入成功前保持脏标记，退出阶段可重试
     wchar_t path[MAX_PATH];
     if (!AppPathGetConfigFile(path, ARRAYSIZE(path))) {
         return;
     }
     if (ConfigSave(&state->Config, path)) {
+        state->WindowConfigDirty = FALSE;
         LoggerInfo(L"配置已保存：%ls", path);
     } else {
         LoggerError(L"配置保存失败：%ls", path);
     }
 }
 
-static void SaveMenuConfig(const WindowState* state)
+static void SaveMenuConfig(WindowState* state)
 {
+    state->MenuConfigDirty = TRUE; // 写入成功前保持脏标记，退出阶段可重试
     wchar_t path[MAX_PATH];
     if (!AppPathGetMenuFile(path, ARRAYSIZE(path))) {
         return;
     }
     if (MenuStoreSave(&state->Menu, path)) {
+        state->MenuConfigDirty = FALSE;
         LoggerInfo(L"抽屉菜单已保存：%ls（菜单 %d 个）", path, state->Menu.CategoryCount);
     } else {
         LoggerError(L"抽屉菜单保存失败：%ls", path);
@@ -572,7 +1075,8 @@ static void StartTrackingMouse(WindowState* state)
 
 static void ScheduleHideIfNeeded(WindowState* state)
 {
-    if (!state->ShouldShow || !state->Config.AutoHide || state->IsDragging || state->MenuOpen) {
+    if (!state->ShouldShow || !state->Config.AutoHide || state->IsDragging || state->MenuOpen ||
+        IsShortcutPointerBusy(state)) {
         return;
     }
     if (IsCursorInsideWindow(state->Window)) {
@@ -657,6 +1161,9 @@ static void ApplyVisibility(WindowState* state, BOOL expand, BOOL animate)
             }
         }
         ClampMenuScroll(state);
+        if (IsShortcutPointerBusy(state)) {
+            CancelShortcutDrag(state);
+        }
         if (state->ScrollDragging) {
             state->ScrollDragging = FALSE;
             if (GetCapture() == state->Window) {
@@ -709,7 +1216,8 @@ static void ApplyVisibility(WindowState* state, BOOL expand, BOOL animate)
 // 隐藏状态下轮询鼠标位置：鼠标碰到停靠边缘的触发区时滑出窗体
 static void OnEdgeMonitorTimer(WindowState* state)
 {
-    if (state->Window == NULL || state->ShouldShow || state->IsAnimating || state->IsDragging || state->MenuOpen) {
+    if (state->Window == NULL || state->ShouldShow || state->IsAnimating || state->IsDragging || state->MenuOpen ||
+        IsShortcutPointerBusy(state)) {
         return;
     }
     POINT cursor;
@@ -999,7 +1507,7 @@ static LRESULT CALLBACK MouseWheelHookProc(int code, WPARAM wParam, LPARAM lPara
     if (code == HC_ACTION && wParam == WM_MOUSEWHEEL) {
         WindowState* state = MainWindowState;
         if (state != NULL && state->Window != NULL && state->ShouldShow && !state->ModalDialogOpen &&
-            !state->ScrollDragging && IsWindowVisible(state->Window) &&
+            !state->ScrollDragging && !IsShortcutPointerBusy(state) && IsWindowVisible(state->Window) &&
             GetForegroundWindow() != state->Window) {
             const MSLLHOOKSTRUCT* info = (const MSLLHOOKSTRUCT*)lParam;
             RECT rect;
@@ -1233,6 +1741,366 @@ static BOOL UpdateHoverState(WindowState* state, POINT point)
         return TRUE;
     }
     return FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// 快捷方式拖动排序
+// ---------------------------------------------------------------------------
+
+// 点到矩形的最近距离平方（点在矩形内时为 0）
+static long DistanceToRectSquared(const RECT* rect, POINT point)
+{
+    long dx = 0;
+    long dy = 0;
+    if (point.x < rect->left) {
+        dx = rect->left - point.x;
+    } else if (point.x > rect->right) {
+        dx = point.x - rect->right;
+    }
+    if (point.y < rect->top) {
+        dy = rect->top - point.y;
+    } else if (point.y > rect->bottom) {
+        dy = point.y - rect->bottom;
+    }
+    return dx * dx + dy * dy;
+}
+
+// 根据鼠标位置查找放置目标：其它分类标题行（追加到末尾）或当前展开分类的最近网格槽位。
+// outSlot 为网格槽位：0..ShortcutCount-1 表示某个快捷方式，ShortcutCount 表示“＋ 添加”槽。
+static BOOL FindShortcutDropTarget(const WindowState* state, POINT point, int* outCategory, int* outSlot, BOOL* outOnHeader)
+{
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+
+    // 其它分类标题行：拖到标题上表示追加到该分类末尾
+    for (int index = 0; index < layout.RowCount; index++) {
+        const MenuRowLayout* row = &layout.Rows[index];
+        if (row->Kind != MenuRowCategory || row->CategoryIndex == state->DragCategory) {
+            continue;
+        }
+        if (PtInRect(&row->Rect, point) && PtInRect(&row->ClipRect, point)) {
+            *outCategory = row->CategoryIndex;
+            *outSlot = state->Menu.Categories[row->CategoryIndex].ShortcutCount;
+            *outOnHeader = TRUE;
+            return TRUE;
+        }
+    }
+
+    // 展开分类的图标网格：按到格子边缘的距离找最近槽位（包含格子间隙）
+    int bestCategory = -1;
+    int bestSlot = -1;
+    long bestDistance = 0x7FFFFFFFL;
+    for (int index = 0; index < layout.RowCount; index++) {
+        const MenuRowLayout* row = &layout.Rows[index];
+        if (row->Kind != MenuRowShortcut && row->Kind != MenuRowAddShortcut) {
+            continue;
+        }
+        if (!PtInRect(&row->ClipRect, point)) {
+            continue;
+        }
+        long distance = DistanceToRectSquared(&row->Rect, point);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            bestCategory = row->CategoryIndex;
+            bestSlot = row->Kind == MenuRowShortcut
+                ? row->ShortcutIndex
+                : state->Menu.Categories[row->CategoryIndex].ShortcutCount;
+        }
+    }
+    if (bestCategory < 0) {
+        return FALSE;
+    }
+    *outCategory = bestCategory;
+    *outSlot = bestSlot;
+    *outOnHeader = FALSE;
+    return TRUE;
+}
+
+// 把当前鼠标位置换算为有效的移动目标（同一位置或目标已满时视为无目标）
+static void UpdateDragTarget(WindowState* state)
+{
+    state->DragTargetValid = FALSE;
+    if (!state->ShortcutDragActive) {
+        return;
+    }
+    int category = -1;
+    int slot = -1;
+    BOOL onHeader = FALSE;
+    if (!FindShortcutDropTarget(state, state->DragCursor, &category, &slot, &onHeader)) {
+        return;
+    }
+    if (category == state->DragCategory) {
+        int count = state->Menu.Categories[category].ShortcutCount;
+        int finalIndex = slot >= count ? count - 1 : slot; // 落到“＋ 添加”槽 = 移到末尾
+        if (finalIndex < 0 || finalIndex == state->DragShortcut) {
+            return; // 原地不动
+        }
+        state->DragTargetValid = TRUE;
+        state->DragTargetOnHeader = FALSE;
+        state->DragTargetCategory = category;
+        state->DragTargetSlot = slot;
+        state->DragTargetIndex = finalIndex;
+    } else {
+        const MenuCategory* destination = &state->Menu.Categories[category];
+        if (destination->ShortcutCount >= MaxMenuShortcuts) {
+            return;
+        }
+        state->DragTargetValid = TRUE;
+        state->DragTargetOnHeader = TRUE;
+        state->DragTargetCategory = category;
+        state->DragTargetSlot = destination->ShortcutCount;
+        state->DragTargetIndex = destination->ShortcutCount; // 追加到末尾
+    }
+}
+
+static void UpdateDragAutoScroll(WindowState* state)
+{
+    int direction = 0;
+    MenuLayout layout;
+    ComputeMenuLayout(state, &layout);
+    int margin = ScaleValue(state, DragAutoScrollMargin);
+    if (state->ShortcutDragActive && layout.MaxScroll > 0) {
+        if (state->DragCursor.y < layout.ListRect.top + margin && state->MenuScroll > 0) {
+            direction = -1;
+        } else if (state->DragCursor.y > layout.ListRect.bottom - margin && state->MenuScroll < layout.MaxScroll) {
+            direction = 1;
+        }
+    }
+    state->DragScrollDirection = direction;
+    if (direction != 0 && !state->DragScrollTimerActive && state->Window != NULL) {
+        SetTimer(state->Window, TimerIdDragScroll, DragScrollIntervalMs, NULL);
+        state->DragScrollTimerActive = TRUE;
+    } else if (direction == 0 && state->DragScrollTimerActive) {
+        if (state->Window != NULL) {
+            KillTimer(state->Window, TimerIdDragScroll);
+        }
+        state->DragScrollTimerActive = FALSE;
+    }
+}
+
+static void OnDragScrollTimer(WindowState* state)
+{
+    if (!state->ShortcutDragActive || state->DragScrollDirection == 0 || state->Window == NULL) {
+        if (state->Window != NULL) {
+            KillTimer(state->Window, TimerIdDragScroll);
+        }
+        state->DragScrollTimerActive = FALSE;
+        return;
+    }
+    ScrollMenuBy(state, state->DragScrollDirection * ScaleValue(state, DragAutoScrollStep));
+    UpdateDragTarget(state);
+    InvalidateRect(state->Window, NULL, FALSE);
+}
+
+static void InvalidateDragScrollTimer(WindowState* state)
+{
+    if (state->Window != NULL) {
+        KillTimer(state->Window, TimerIdDragScroll);
+    }
+    state->DragScrollTimerActive = FALSE;
+    state->DragScrollDirection = 0;
+}
+
+static void ReleasePointerCapture(WindowState* state)
+{
+    if (state->Window != NULL && GetCapture() == state->Window) {
+        ReleaseCapture();
+    }
+}
+
+// 左键按在快捷方式图标上：先记录为“待拖动”，松开时若未移动则视为单击启动
+static void BeginShortcutPointer(WindowState* state, int categoryIndex, int shortcutIndex, POINT point, const RECT* tileRect)
+{
+    state->PointerDownActive = TRUE;
+    state->PointerCategory = categoryIndex;
+    state->PointerShortcut = shortcutIndex;
+    state->PointerDownPoint = point;
+    state->PointerDownTileRect = *tileRect;
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    if (state->Window != NULL) {
+        KillTimer(state->Window, TimerIdHideDelay);
+        KillTimer(state->Window, TimerIdTooltip);
+    }
+    state->TooltipVisible = FALSE;
+    SetCapture(state->Window);
+    InvalidateRect(state->Window, NULL, FALSE);
+}
+
+// 拖动重绘节流：高回报率鼠标会以数百赫兹触发 WM_MOUSEMOVE，
+// 每次移动都整窗重绘会把 CPU 占满导致拖动发涩；这里限制到约 60 帧/秒，
+// 节流期间用一次性定时器补一次重绘，保证最终画面与鼠标位置一致。
+static void RequestDragRepaint(WindowState* state)
+{
+    if (state->Window == NULL) {
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (now - state->DragLastRepaintTick >= DragRepaintIntervalMs) {
+        state->DragLastRepaintTick = now;
+        InvalidateRect(state->Window, NULL, FALSE);
+        return;
+    }
+    if (!state->DragRepaintTimerActive) {
+        SetTimer(state->Window, TimerIdDragRepaint, DragRepaintIntervalMs, NULL);
+        state->DragRepaintTimerActive = TRUE;
+    }
+}
+
+static void StopDragRepaintTimer(WindowState* state)
+{
+    if (state->DragRepaintTimerActive && state->Window != NULL) {
+        KillTimer(state->Window, TimerIdDragRepaint);
+    }
+    state->DragRepaintTimerActive = FALSE;
+}
+
+static void StartShortcutDrag(WindowState* state, POINT point)
+{
+    state->PointerDownActive = FALSE;
+    state->ShortcutDragActive = TRUE;
+    state->DragCategory = state->PointerCategory;
+    state->DragShortcut = state->PointerShortcut;
+    state->DragGrabOffset.x = state->PointerDownPoint.x - state->PointerDownTileRect.left;
+    state->DragGrabOffset.y = state->PointerDownPoint.y - state->PointerDownTileRect.top;
+    state->DragTileSize.cx = state->PointerDownTileRect.right - state->PointerDownTileRect.left;
+    state->DragTileSize.cy = state->PointerDownTileRect.bottom - state->PointerDownTileRect.top;
+    state->DragCursor = point;
+    state->DragTargetValid = FALSE;
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    state->DragLastRepaintTick = 0; // 立即绘制第一帧
+    UpdateDragTarget(state);
+    UpdateDragAutoScroll(state);
+    RequestDragRepaint(state);
+}
+
+static void UpdateShortcutPointerMove(WindowState* state, POINT point)
+{
+    if (state->ShortcutDragActive) {
+        state->DragCursor = point;
+        UpdateDragTarget(state);
+        UpdateDragAutoScroll(state);
+        RequestDragRepaint(state);
+        return;
+    }
+    if (state->PointerDownActive) {
+        int thresholdX = GetSystemMetrics(SM_CXDRAG);
+        int thresholdY = GetSystemMetrics(SM_CYDRAG);
+        if (thresholdX < 4) {
+            thresholdX = 4;
+        }
+        if (thresholdY < 4) {
+            thresholdY = 4;
+        }
+        if (abs(point.x - state->PointerDownPoint.x) >= thresholdX ||
+            abs(point.y - state->PointerDownPoint.y) >= thresholdY) {
+            StartShortcutDrag(state, point);
+        }
+    }
+}
+
+static void FinishShortcutDrag(WindowState* state)
+{
+    int sourceCategory = state->DragCategory;
+    int sourceShortcut = state->DragShortcut;
+    wchar_t movedName[MenuNameCapacity];
+    movedName[0] = L'\0';
+    if (sourceCategory >= 0 && sourceCategory < state->Menu.CategoryCount) {
+        const MenuCategory* category = &state->Menu.Categories[sourceCategory];
+        if (sourceShortcut >= 0 && sourceShortcut < category->ShortcutCount) {
+            StringCchCopyW(movedName, ARRAYSIZE(movedName), category->Shortcuts[sourceShortcut].Name);
+        }
+    }
+
+    UpdateDragTarget(state);
+    BOOL moved = FALSE;
+    int targetCategory = state->DragTargetCategory;
+    int targetIndex = state->DragTargetIndex;
+    if (state->DragTargetValid) {
+        moved = MenuStoreMoveShortcut(&state->Menu, sourceCategory, sourceShortcut, targetCategory, targetIndex);
+    }
+
+    state->ShortcutDragActive = FALSE;
+    state->DragTargetValid = FALSE;
+    state->DragTargetOnHeader = FALSE;
+    state->DragScrollDirection = 0;
+    StopDragRepaintTimer(state);
+    InvalidateDragScrollTimer(state);
+    state->HoverKind = HoverNone;
+    state->HoverCategory = -1;
+    state->HoverShortcut = -1;
+    ReleasePointerCapture(state);
+
+    if (moved) {
+        ClampMenuScroll(state);
+        SaveMenuConfig(state);
+        if (sourceCategory == targetCategory) {
+            LoggerInfo(L"拖动排序快捷方式：“%ls”移动到第 %d 位", movedName, targetIndex + 1);
+        } else {
+            LoggerInfo(L"拖动移动快捷方式：“%ls”移动到菜单“%ls”第 %d 位",
+                movedName, state->Menu.Categories[targetCategory].Name, targetIndex + 1);
+        }
+    }
+    InvalidateRect(state->Window, NULL, TRUE);
+}
+
+// 返回 TRUE 表示本次松开已被处理（启动或结束拖动），不再走普通点击逻辑
+static BOOL FinishShortcutPointerUp(WindowState* state)
+{
+    if (state->ShortcutDragActive) {
+        FinishShortcutDrag(state);
+        return TRUE;
+    }
+    if (state->PointerDownActive) {
+        int categoryIndex = state->PointerCategory;
+        int shortcutIndex = state->PointerShortcut;
+        state->PointerDownActive = FALSE;
+        ReleasePointerCapture(state);
+        InvalidateRect(state->Window, NULL, FALSE);
+        LaunchShortcut(state, categoryIndex, shortcutIndex);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void CancelShortcutDrag(WindowState* state)
+{
+    if (!IsShortcutPointerBusy(state)) {
+        return;
+    }
+    state->PointerDownActive = FALSE;
+    state->ShortcutDragActive = FALSE;
+    state->DragTargetValid = FALSE;
+    state->DragTargetOnHeader = FALSE;
+    StopDragRepaintTimer(state);
+    InvalidateDragScrollTimer(state);
+    ReleasePointerCapture(state);
+    if (state->Window != NULL) {
+        InvalidateRect(state->Window, NULL, FALSE);
+    }
+}
+
+// 放置目标高亮框：强调色描边 + 淡强调色填充
+static void PaintDropIndicator(const WindowState* state, HDC dc, const RECT* rect)
+{
+    const ThemePalette* palette = &state->Palette;
+    int diameter = ScaleValue(state, palette->CornerRadius <= 2 ? 4 : palette->CornerRadius * 2);
+    int penWidth = ScaleValue(state, BaseDragIndicatorPen);
+    if (penWidth < 2) {
+        penWidth = 2;
+    }
+    HBRUSH brush = CreateSolidBrush(MixColor(palette->AccentText, palette->WindowBackground, 0.80));
+    HPEN pen = CreatePen(PS_SOLID, penWidth, palette->AccentText);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rect->left, rect->top, rect->right, rect->bottom, diameter, diameter);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
 }
 
 static void HandleAddCategory(WindowState* state)
@@ -1721,7 +2589,8 @@ static void HandleClientLeftClick(WindowState* state, POINT point)
             state->LastCategoryClick = row->CategoryIndex;
             ToggleCategoryExpand(state, row->CategoryIndex);
         } else {
-            LaunchShortcut(state, row->CategoryIndex, row->ShortcutIndex);
+            // 快捷方式：按下时先不启动，松开且未拖动才启动；移动超过阈值则进入拖动排序
+            BeginShortcutPointer(state, row->CategoryIndex, row->ShortcutIndex, point, &row->Rect);
         }
         return;
     }
@@ -2075,38 +2944,30 @@ static void SnapToEdge(WindowState* state)
 // 绘制
 // ---------------------------------------------------------------------------
 
-// 获取一级菜单自定义图标（带缓存）；未设置或加载失败返回 NULL，使用首字图标
+// 获取一级菜单自定义图标（带缓存）；未设置或加载失败返回 NULL，使用首字图标。
+// 首次遇到未缓存的路径时只登记后台加载请求，当前帧先显示首字图标，完成后自动刷新。
 static HICON GetCategoryIcon(WindowState* state, const wchar_t* iconPath)
 {
     if (iconPath == NULL || iconPath[0] == L'\0') {
         return NULL;
     }
+    UINT hash = HashIconKey(iconPath);
     for (int index = 0; index < state->CategoryIconCacheCount; index++) {
-        if (wcscmp(state->CategoryIconCache[index].Command, iconPath) == 0) {
-            state->CategoryIconCache[index].LastUseTick = GetTickCount64();
-            return state->CategoryIconCache[index].Icon;
-        }
-    }
-
-    HICON icon = NULL;
-    const wchar_t* extension = wcsrchr(iconPath, L'.');
-    if (extension != NULL && lstrcmpiW(extension, L".ico") == 0) {
-        icon = (HICON)LoadImageW(NULL, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-    }
-    if (icon == NULL) {
-        SHFILEINFOW fileInfo;
-        ZeroMemory(&fileInfo, sizeof(fileInfo));
-        DWORD_PTR result = SHGetFileInfoW(iconPath, 0, &fileInfo, sizeof(fileInfo), SHGFI_ICON | SHGFI_LARGEICON);
-        if (result != 0 && fileInfo.hIcon != NULL) {
-            icon = fileInfo.hIcon;
+        ShortcutIconCacheEntry* entry = &state->CategoryIconCache[index];
+        if (entry->Hash == hash && wcscmp(entry->Command, iconPath) == 0) {
+            entry->LastUseTick = GetTickCount64();
+            return entry->Ready ? entry->Icon : NULL;
         }
     }
 
     ShortcutIconCacheEntry* entry = AllocateIconCacheEntry(state->CategoryIconCache,
-        &state->CategoryIconCacheCount, GetTickCount64());
+        &state->CategoryIconCacheCount, CategoryIconCacheSize, GetTickCount64());
     StringCchCopyW(entry->Command, ARRAYSIZE(entry->Command), iconPath);
-    entry->Icon = icon;
-    return icon;
+    entry->Hash = hash;
+    entry->Ready = FALSE;
+    entry->Icon = NULL;
+    RequestIconLoad(IconLoadCategory, iconPath);
+    return NULL;
 }
 
 static RECT PaintRowIcon(WindowState* state, HDC dc, const RECT* row, const wchar_t* name, int cornerLogical,
@@ -2307,7 +3168,8 @@ static void FormatShortcutName(const wchar_t* name, wchar_t* buffer, int capacit
     buffer[outputLength] = L'\0';
 }
 
-// 获取快捷方式对应的程序/文件图标（带缓存）；网址或取不到图标时返回 NULL，使用首字图标
+// 获取快捷方式对应的程序/文件图标（带缓存）；网址或取不到图标时返回 NULL，使用首字图标。
+// 首次遇到未缓存的命令时只登记后台加载请求，当前帧先显示首字图标，完成后自动刷新。
 static HICON GetShortcutIcon(WindowState* state, const wchar_t* command)
 {
     if (command == NULL || command[0] == L'\0') {
@@ -2317,36 +3179,23 @@ static HICON GetShortcutIcon(WindowState* state, const wchar_t* command)
         return NULL;
     }
 
+    UINT hash = HashIconKey(command);
     for (int index = 0; index < state->IconCacheCount; index++) {
-        if (wcscmp(state->IconCache[index].Command, command) == 0) {
-            state->IconCache[index].LastUseTick = GetTickCount64();
-            return state->IconCache[index].Icon;
+        ShortcutIconCacheEntry* entry = &state->IconCache[index];
+        if (entry->Hash == hash && wcscmp(entry->Command, command) == 0) {
+            entry->LastUseTick = GetTickCount64();
+            return entry->Ready ? entry->Icon : NULL;
         }
-    }
-
-    const wchar_t* target = command;
-    wchar_t resolvedPath[MAX_PATH];
-    BOOL hasPathPart = wcschr(command, L'\\') != NULL || wcschr(command, L'/') != NULL || wcschr(command, L':') != NULL;
-    if (!hasPathPart) {
-        DWORD found = SearchPathW(NULL, command, NULL, ARRAYSIZE(resolvedPath), resolvedPath, NULL);
-        if (found > 0 && found < ARRAYSIZE(resolvedPath)) {
-            target = resolvedPath;
-        }
-    }
-
-    HICON icon = NULL;
-    SHFILEINFOW fileInfo;
-    ZeroMemory(&fileInfo, sizeof(fileInfo));
-    DWORD_PTR result = SHGetFileInfoW(target, 0, &fileInfo, sizeof(fileInfo), SHGFI_ICON | SHGFI_LARGEICON);
-    if (result != 0 && fileInfo.hIcon != NULL) {
-        icon = fileInfo.hIcon;
     }
 
     ShortcutIconCacheEntry* entry = AllocateIconCacheEntry(state->IconCache,
-        &state->IconCacheCount, GetTickCount64());
+        &state->IconCacheCount, MenuIconCacheSize, GetTickCount64());
     StringCchCopyW(entry->Command, ARRAYSIZE(entry->Command), command);
-    entry->Icon = icon;
-    return icon;
+    entry->Hash = hash;
+    entry->Ready = FALSE;
+    entry->Icon = NULL;
+    RequestIconLoad(IconLoadShortcut, command);
+    return NULL;
 }
 
 // 绘制图标：有真实程序图标时画图标，否则画圆角首字徽标
@@ -2484,6 +3333,133 @@ static void PaintAddShortcutRow(WindowState* state, HDC dc, const MenuRowLayout*
     }
 }
 
+// 拖动排序时的浮层：目标槽位高亮框 + 跟随鼠标的图标幽灵
+static void PaintShortcutDragOverlay(WindowState* state, HDC dc, int width, int height, const MenuLayout* layout)
+{
+    if (!state->ShortcutDragActive) {
+        return;
+    }
+
+    // 放置目标指示
+    if (state->DragTargetValid) {
+        int targetCategory = state->DragTargetCategory;
+        int targetCount = (targetCategory >= 0 && targetCategory < state->Menu.CategoryCount)
+            ? state->Menu.Categories[targetCategory].ShortcutCount : 0;
+        for (int index = 0; index < layout->RowCount; index++) {
+            const MenuRowLayout* row = &layout->Rows[index];
+            BOOL match = FALSE;
+            if (row->Kind == MenuRowCategory) {
+                match = state->DragTargetOnHeader && row->CategoryIndex == targetCategory;
+            } else if (row->Kind == MenuRowShortcut) {
+                match = !state->DragTargetOnHeader && row->CategoryIndex == targetCategory &&
+                    row->ShortcutIndex == state->DragTargetSlot;
+            } else if (row->Kind == MenuRowAddShortcut) {
+                match = !state->DragTargetOnHeader && row->CategoryIndex == targetCategory &&
+                    state->DragTargetSlot >= targetCount;
+            }
+            if (!match) {
+                continue;
+            }
+            int saved = SaveDC(dc);
+            IntersectClipRect(dc, row->ClipRect.left, row->ClipRect.top, row->ClipRect.right, row->ClipRect.bottom);
+            RECT indicator = row->Rect;
+            if (row->Kind == MenuRowCategory) {
+                indicator.right = row->DeleteRect.left; // 只框住图标与名称区域
+            }
+            PaintDropIndicator(state, dc, &indicator);
+            RestoreDC(dc, saved);
+            break;
+        }
+    }
+
+    // 跟随鼠标的被拖动图标
+    if (state->DragCategory < 0 || state->DragCategory >= state->Menu.CategoryCount) {
+        return;
+    }
+    const MenuCategory* category = &state->Menu.Categories[state->DragCategory];
+    if (state->DragShortcut < 0 || state->DragShortcut >= category->ShortcutCount) {
+        return;
+    }
+    const ShortcutItem* shortcut = &category->Shortcuts[state->DragShortcut];
+    int tileWidth = state->DragTileSize.cx;
+    int tileHeight = state->DragTileSize.cy;
+    if (tileWidth <= 0 || tileHeight <= 0) {
+        return;
+    }
+    int titleHeight = ScaleValue(state, BaseTitleBarHeight);
+    RECT ghost;
+    ghost.left = state->DragCursor.x - state->DragGrabOffset.x;
+    ghost.top = state->DragCursor.y - state->DragGrabOffset.y;
+    if (ghost.left < 0) {
+        ghost.left = 0;
+    }
+    if (ghost.left + tileWidth > width) {
+        ghost.left = width - tileWidth;
+    }
+    if (ghost.top < titleHeight) {
+        ghost.top = titleHeight;
+    }
+    if (ghost.top + tileHeight > height) {
+        ghost.top = height - tileHeight;
+    }
+    if (ghost.left < 0 || ghost.top < titleHeight) {
+        return;
+    }
+    ghost.right = ghost.left + tileWidth;
+    ghost.bottom = ghost.top + tileHeight;
+
+    const ThemePalette* palette = &state->Palette;
+    int diameter = ScaleValue(state, palette->CornerRadius <= 2 ? 4 : palette->CornerRadius * 2);
+    int shadowOffset = ScaleValue(state, 3);
+    if (shadowOffset < 2) {
+        shadowOffset = 2;
+    }
+
+    // 阴影
+    HBRUSH shadowBrush = CreateSolidBrush(MixColor(palette->WindowBackground, RGB(0, 0, 0), 0.72));
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+    HGDIOBJ oldBrush = SelectObject(dc, shadowBrush);
+    RoundRect(dc, ghost.left + shadowOffset, ghost.top + shadowOffset,
+        ghost.right + shadowOffset, ghost.bottom + shadowOffset, diameter, diameter);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(shadowBrush);
+
+    // 卡片本体（强调色描边）
+    int penWidth = ScaleValue(state, BaseDragIndicatorPen);
+    if (penWidth < 2) {
+        penWidth = 2;
+    }
+    HBRUSH cardBrush = CreateSolidBrush(palette->CardHoverBackground);
+    HPEN cardPen = CreatePen(PS_SOLID, penWidth, palette->AccentText);
+    oldBrush = SelectObject(dc, cardBrush);
+    oldPen = SelectObject(dc, cardPen);
+    RoundRect(dc, ghost.left, ghost.top, ghost.right, ghost.bottom, diameter, diameter);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(cardPen);
+    DeleteObject(cardBrush);
+
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, ghost.left, ghost.top, ghost.right, ghost.bottom);
+    HICON icon = GetShortcutIcon(state, shortcut->Command);
+    PaintTileIcon(state, dc, &ghost, shortcut->Name, icon);
+    wchar_t labelText[32];
+    FormatShortcutName(shortcut->Name, labelText, ARRAYSIZE(labelText));
+    RECT nameRect;
+    nameRect.left = ghost.left + ScaleValue(state, 2);
+    nameRect.right = ghost.right - ScaleValue(state, 2);
+    nameRect.top = ghost.top + ScaleValue(state, 8) + ScaleValue(state, BaseShortcutIconSize) + ScaleValue(state, 4);
+    nameRect.bottom = ghost.bottom - ScaleValue(state, 4);
+    if (nameRect.right > nameRect.left && nameRect.bottom > nameRect.top) {
+        SelectObject(dc, state->CommandFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, palette->AccentText);
+        DrawTextW(dc, labelText, -1, &nameRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    RestoreDC(dc, saved);
+}
+
 // 标题栏图钉按钮：pinned = 锁定窗体（取消自动隐藏），否则恢复自动隐藏
 static void PaintTitlePinButton(WindowState* state, HDC dc, const RECT* rect, BOOL pinned, BOOL hovered)
 {
@@ -2550,6 +3526,62 @@ static void PaintTitlePinButton(WindowState* state, HDC dc, const RECT* rect, BO
     }
 }
 
+// 获取与窗口同尺寸的持久化后备缓冲 DC（尺寸变化时重建），避免每帧重新分配位图
+static HDC EnsureBackBuffer(WindowState* state, HDC targetDc, int width, int height)
+{
+    if (state->BackBufferDc != NULL && state->BackBufferWidth == width && state->BackBufferHeight == height) {
+        return state->BackBufferDc;
+    }
+    if (state->BackBufferDc != NULL) {
+        if (state->BackBufferOldBitmap != NULL) {
+            SelectObject(state->BackBufferDc, state->BackBufferOldBitmap);
+            state->BackBufferOldBitmap = NULL;
+        }
+        if (state->BackBufferBitmap != NULL) {
+            DeleteObject(state->BackBufferBitmap);
+            state->BackBufferBitmap = NULL;
+        }
+        DeleteDC(state->BackBufferDc);
+        state->BackBufferDc = NULL;
+        state->BackBufferWidth = 0;
+        state->BackBufferHeight = 0;
+    }
+    HDC dc = CreateCompatibleDC(targetDc);
+    if (dc == NULL) {
+        return NULL;
+    }
+    HBITMAP bitmap = CreateCompatibleBitmap(targetDc, width, height);
+    if (bitmap == NULL) {
+        DeleteDC(dc);
+        return NULL;
+    }
+    state->BackBufferOldBitmap = SelectObject(dc, bitmap);
+    state->BackBufferBitmap = bitmap;
+    state->BackBufferDc = dc;
+    state->BackBufferWidth = width;
+    state->BackBufferHeight = height;
+    return dc;
+}
+
+static void FreeBackBuffer(WindowState* state)
+{
+    if (state->BackBufferDc == NULL) {
+        return;
+    }
+    if (state->BackBufferOldBitmap != NULL) {
+        SelectObject(state->BackBufferDc, state->BackBufferOldBitmap);
+        state->BackBufferOldBitmap = NULL;
+    }
+    if (state->BackBufferBitmap != NULL) {
+        DeleteObject(state->BackBufferBitmap);
+        state->BackBufferBitmap = NULL;
+    }
+    DeleteDC(state->BackBufferDc);
+    state->BackBufferDc = NULL;
+    state->BackBufferWidth = 0;
+    state->BackBufferHeight = 0;
+}
+
 static void PaintWindow(WindowState* state, HWND window)
 {
     PAINTSTRUCT paint;
@@ -2565,18 +3597,7 @@ static void PaintWindow(WindowState* state, HWND window)
     }
 
     // 双缓冲绘制：先画到内存位图再一次性拷贝到窗口，避免悬停高亮/滚动时闪烁抖动
-    HDC dc = CreateCompatibleDC(targetDc);
-    HBITMAP backBuffer = NULL;
-    HGDIOBJ oldBackBitmap = NULL;
-    if (dc != NULL) {
-        backBuffer = CreateCompatibleBitmap(targetDc, width, height);
-        if (backBuffer != NULL) {
-            oldBackBitmap = SelectObject(dc, backBuffer);
-        } else {
-            DeleteDC(dc);
-            dc = NULL;
-        }
-    }
+    HDC dc = EnsureBackBuffer(state, targetDc, width, height);
     if (dc == NULL) {
         dc = targetDc; // 内存不足时回退为直接绘制
     }
@@ -2652,6 +3673,9 @@ static void PaintWindow(WindowState* state, HWND window)
         }
     }
     RestoreDC(dc, bodySavedDc);
+
+    // 快捷方式拖动排序浮层（目标高亮 + 跟随鼠标的图标）
+    PaintShortcutDragOverlay(state, dc, width, height, &layout);
 
     // 垂直滚动条
     if (layout.MaxScroll > 0) {
@@ -2760,13 +3784,6 @@ static void PaintWindow(WindowState* state, HWND window)
 
     if (dc != targetDc) {
         BitBlt(targetDc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-        if (oldBackBitmap != NULL) {
-            SelectObject(dc, oldBackBitmap);
-        }
-        if (backBuffer != NULL) {
-            DeleteObject(backBuffer);
-        }
-        DeleteDC(dc);
     }
     EndPaint(window, &paint);
 }
@@ -2883,6 +3900,13 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
         return 0;
     }
 
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && state->ShortcutDragActive) {
+            SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
+            return TRUE;
+        }
+        break;
+
     case WM_LBUTTONUP:
         if (state->ScrollDragging) {
             state->ScrollDragging = FALSE;
@@ -2892,6 +3916,9 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
             InvalidateRect(window, NULL, FALSE);
             return 0;
         }
+        if (FinishShortcutPointerUp(state)) {
+            return 0;
+        }
         break;
 
     case WM_CAPTURECHANGED:
@@ -2899,11 +3926,25 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
             state->ScrollDragging = FALSE;
             InvalidateRect(window, NULL, FALSE);
         }
+        if (IsShortcutPointerBusy(state)) {
+            // 捕获被其它窗口夺走：取消本次按下 / 拖动，不启动快捷方式
+            state->PointerDownActive = FALSE;
+            state->ShortcutDragActive = FALSE;
+            state->DragTargetValid = FALSE;
+            state->DragTargetOnHeader = FALSE;
+            StopDragRepaintTimer(state);
+            InvalidateDragScrollTimer(state);
+            InvalidateRect(window, NULL, FALSE);
+        }
         return 0;
 
     case WM_KEYDOWN: {
         if (!state->ShouldShow) {
             break;
+        }
+        if (wParam == VK_ESCAPE && IsShortcutPointerBusy(state)) {
+            CancelShortcutDrag(state);
+            return 0;
         }
         int step = ScaleValue(state, BaseMenuRowHeight) + ScaleValue(state, BaseMenuRowGap);
         MenuLayout layout;
@@ -2942,6 +3983,11 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
             KillTimer(window, TimerIdHideDelay);
             return 0;
         }
+        if (IsShortcutPointerBusy(state)) {
+            KillTimer(window, TimerIdHideDelay);
+            UpdateShortcutPointerMove(state, point);
+            return 0;
+        }
         if (UpdateHoverState(state, point)) {
             InvalidateRect(window, NULL, FALSE);
         }
@@ -2964,14 +4010,15 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
             state->HoverShortcut = -1;
             InvalidateRect(window, NULL, FALSE);
         }
-        if (state->ShouldShow && state->Config.AutoHide && !state->IsDragging && !state->MenuOpen) {
+        if (state->ShouldShow && state->Config.AutoHide && !state->IsDragging && !state->MenuOpen &&
+            !IsShortcutPointerBusy(state)) {
             UINT delay = state->Config.HideDelayMs > 0 ? (UINT)state->Config.HideDelayMs : 1;
             SetTimer(window, TimerIdHideDelay, delay, NULL);
         }
         return 0;
 
     case WM_MOUSEWHEEL: {
-        if (!state->ShouldShow || state->ScrollDragging) {
+        if (!state->ShouldShow || state->ScrollDragging || IsShortcutPointerBusy(state)) {
             return 0;
         }
         int delta = (int)(short)HIWORD(wParam);
@@ -2992,8 +4039,21 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
         if (wParam == TimerIdHideDelay) {
             KillTimer(window, TimerIdHideDelay);
             if (state->ShouldShow && state->Config.AutoHide && !state->IsDragging && !state->MenuOpen &&
-                !IsCursorInsideWindow(window)) {
+                !IsShortcutPointerBusy(state) && !IsCursorInsideWindow(window)) {
                 ApplyVisibility(state, FALSE, TRUE);
+            }
+            return 0;
+        }
+        if (wParam == TimerIdDragScroll) {
+            OnDragScrollTimer(state);
+            return 0;
+        }
+        if (wParam == TimerIdDragRepaint) {
+            KillTimer(window, TimerIdDragRepaint);
+            state->DragRepaintTimerActive = FALSE;
+            if (state->ShortcutDragActive) {
+                state->DragLastRepaintTick = GetTickCount64();
+                InvalidateRect(window, NULL, FALSE);
             }
             return 0;
         }
@@ -3038,6 +4098,44 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
     case TrayCallbackMessage:
         HandleTrayClick(state, LOWORD(lParam));
         return 0;
+
+    case ActivateInstanceMessage:
+        if (!state->ModalDialogOpen) {
+            state->DockMonitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            ApplyVisibility(state, TRUE, TRUE);
+            SetForegroundWindow(window);
+        }
+        return 0;
+
+    case IconLoadedMessage: {
+        IconLoadResult* result = (IconLoadResult*)lParam;
+        if (result == NULL) {
+            return 0;
+        }
+        ShortcutIconCacheEntry* cache = result->Kind == IconLoadShortcut ? state->IconCache : state->CategoryIconCache;
+        int count = result->Kind == IconLoadShortcut ? state->IconCacheCount : state->CategoryIconCacheCount;
+        UINT hash = HashIconKey(result->Key);
+        BOOL updated = FALSE;
+        for (int index = 0; index < count; index++) {
+            ShortcutIconCacheEntry* entry = &cache[index];
+            if (!entry->Ready && entry->Hash == hash && wcscmp(entry->Command, result->Key) == 0) {
+                entry->Icon = result->Icon;
+                entry->Ready = TRUE;
+                result->Icon = NULL;
+                updated = TRUE;
+                break;
+            }
+        }
+        if (result->Icon != NULL) {
+            // 缓存条目已被淘汰（或图标已变更/清除），丢弃本次结果
+            DestroyIcon(result->Icon);
+        }
+        HeapFree(GetProcessHeap(), 0, result);
+        if (updated) {
+            InvalidateRect(window, NULL, FALSE);
+        }
+        return 0;
+    }
 
     case LaunchResultMessage: {
         LaunchRequest* request = (LaunchRequest*)lParam;
@@ -3102,12 +4200,19 @@ static LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam,
     case WM_DESTROY:
         LoggerInfo(L"主窗体销毁");
         RemoveTrayIcon(state);
-        SaveWindowConfig(state);
-        SaveMenuConfig(state);
+        // 各类修改已即时保存；退出时只补写真正未落盘的修改，避免每次退出都重复写盘拖慢退出
+        if (state->WindowConfigDirty) {
+            SaveWindowConfig(state);
+        }
+        if (state->MenuConfigDirty) {
+            SaveMenuConfig(state);
+        }
         PostQuitMessage(0);
         return 0;
 
     case WM_NCDESTROY:
+        IconLoaderShutdown();
+        FreeBackBuffer(state);
         RemoveTrayIcon(state);
         if (MouseWheelHook != NULL) {
             UnhookWindowsHookEx(MouseWheelHook);
@@ -3234,6 +4339,17 @@ BOOL MainWindowCreate(HINSTANCE instance, const AppConfig* config)
         return FALSE;
     }
     MainWindowState = state;
+    IconLoaderEnsureStarted(window);
+    // 后台预加载全部快捷方式与自定义菜单图标（界面不等待，首次展开/滚动时图标已就绪）
+    for (int categoryIndex = 0; categoryIndex < state->Menu.CategoryCount; categoryIndex++) {
+        MenuCategory* category = &state->Menu.Categories[categoryIndex];
+        if (category->IconPath[0] != L'\0') {
+            GetCategoryIcon(state, category->IconPath);
+        }
+        for (int shortcutIndex = 0; shortcutIndex < category->ShortcutCount; shortcutIndex++) {
+            GetShortcutIcon(state, category->Shortcuts[shortcutIndex].Command);
+        }
+    }
     ApplyRoundedWindowCorner(window);
     DragAcceptFiles(window, TRUE); // 允许从资源管理器拖入文件创建快捷方式
     if (MouseWheelHook == NULL) {
@@ -3281,4 +4397,17 @@ void MainWindowDestroy(void)
 HWND MainWindowGetHandle(void)
 {
     return MainWindowState != NULL ? MainWindowState->Window : NULL;
+}
+
+void MainWindowActivateExisting(void)
+{
+    // 首个实例可能刚取得互斥体、主窗体尚未创建完成，短暂重试
+    for (int attempt = 0; attempt < 20; attempt++) {
+        HWND window = FindWindowW(MainWindowClassName, NULL);
+        if (window != NULL) {
+            PostMessageW(window, ActivateInstanceMessage, 0, 0);
+            return;
+        }
+        Sleep(50);
+    }
 }

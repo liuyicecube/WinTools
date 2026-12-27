@@ -47,5 +47,7 @@ BOOL MenuStoreSetCategoryIcon(MenuStore* store, int index, const wchar_t* iconPa
 BOOL MenuStoreSetCategoryName(MenuStore* store, int index, const wchar_t* name);
 BOOL MenuStoreAddShortcut(MenuStore* store, int categoryIndex, const wchar_t* name, const wchar_t* command);
 BOOL MenuStoreRemoveShortcut(MenuStore* store, int categoryIndex, int shortcutIndex);
+// 拖动排序：把快捷方式从 (fromCategory, fromShortcut) 移动到 toCategory 的 toIndex 位置（移动后的最终下标）
+BOOL MenuStoreMoveShortcut(MenuStore* store, int fromCategory, int fromShortcut, int toCategory, int toIndex);
 
 #endif // MENU_STORE_H
