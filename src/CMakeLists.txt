@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LiuyTools VERSION 1.0.0 LANGUAGES C)
+project(LiuyTools VERSION 1.0.0 LANGUAGES C CXX)
 
 # 默认使用 Release 构建（未指定 CMAKE_BUILD_TYPE 时）
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -31,12 +31,15 @@ set(LIUYTOOLS_WIN_LIBS
     advapi32
     ole32
     uuid
+    dwrite
+    d2d1
 )
 
 # ---------------- 主程序 ----------------
 set(LIUYTOOLS_SOURCES
     main.c
     UI/MainWindow.c
+    UI/TextRenderer.cpp
     UI/MenuItemDialog.c
     UI/SettingsWindow.c
     Util/AppPath.c
@@ -44,6 +47,7 @@ set(LIUYTOOLS_SOURCES
     Util/DpiSupport.c
     Util/Logger.c
     Util/MenuStore.c
+    Util/ShortcutResolver.c
     Util/SystemIntegration.c
     Util/ThemePalette.c
 )
@@ -54,7 +58,7 @@ target_compile_definitions(LiuyTools PRIVATE ${LIUYTOOLS_DEFS})
 target_compile_options(LiuyTools PRIVATE ${LIUYTOOLS_WARN_FLAGS})
 target_link_libraries(LiuyTools PRIVATE ${LIUYTOOLS_WIN_LIBS})
 # 静态链接 C 运行时，避免运行依赖外部 DLL
-target_link_options(LiuyTools PRIVATE -static -static-libgcc)
+target_link_options(LiuyTools PRIVATE -static -static-libgcc -static-libstdc++)
 
 # 将默认配置文件复制到可执行文件同目录（供首次运行使用）
 foreach(cfg Config.ini Menu.ini)

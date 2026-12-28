@@ -196,6 +196,34 @@ BOOL MenuStoreMoveShortcut(MenuStore* store, int fromCategory, int fromShortcut,
     return TRUE;
 }
 
+BOOL MenuStoreMoveCategory(MenuStore* store, int fromIndex, int toIndex)
+{
+    if (store == NULL || fromIndex < 0 || fromIndex >= store->CategoryCount) {
+        return FALSE;
+    }
+    if (toIndex < 0) {
+        toIndex = 0;
+    }
+    if (toIndex >= store->CategoryCount) {
+        toIndex = store->CategoryCount - 1;
+    }
+    if (fromIndex == toIndex) {
+        return TRUE;
+    }
+    MenuCategory moved = store->Categories[fromIndex];
+    if (fromIndex < toIndex) {
+        for (int current = fromIndex; current < toIndex; current++) {
+            store->Categories[current] = store->Categories[current + 1];
+        }
+    } else {
+        for (int current = fromIndex; current > toIndex; current--) {
+            store->Categories[current] = store->Categories[current - 1];
+        }
+    }
+    store->Categories[toIndex] = moved;
+    return TRUE;
+}
+
 typedef struct WideBuffer {
     wchar_t* Data;
     int Length;

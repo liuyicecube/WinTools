@@ -49,5 +49,7 @@ BOOL MenuStoreAddShortcut(MenuStore* store, int categoryIndex, const wchar_t* na
 BOOL MenuStoreRemoveShortcut(MenuStore* store, int categoryIndex, int shortcutIndex);
 // 拖动排序：把快捷方式从 (fromCategory, fromShortcut) 移动到 toCategory 的 toIndex 位置（移动后的最终下标）
 BOOL MenuStoreMoveShortcut(MenuStore* store, int fromCategory, int fromShortcut, int toCategory, int toIndex);
+// 拖动排序：把一级菜单（分类及其下全部快捷方式）从 fromIndex 移动到 toIndex 位置（移动后的最终下标）
+BOOL MenuStoreMoveCategory(MenuStore* store, int fromIndex, int toIndex);
 
 #endif // MENU_STORE_H

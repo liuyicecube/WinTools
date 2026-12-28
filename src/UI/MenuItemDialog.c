@@ -1,5 +1,6 @@
 #include "MenuItemDialog.h"
 #include "DpiSupport.h"
+#include "ShortcutResolver.h"
 #include "ThemePalette.h"
 #include <strsafe.h>
 #include <wchar.h>
@@ -275,7 +276,10 @@ static void BrowseForCommand(HWND window)
     openFile.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
 
     if (GetOpenFileNameW(&openFile)) {
-        SetWindowTextW(DialogCommandEdit, filePath);
+        // 选中快捷方式时直接填入目标路径（带参数），避免原快捷方式被删除后失效
+        wchar_t resolvedPath[MenuPathCapacity];
+        ResolveShortcutPath(filePath, resolvedPath, ARRAYSIZE(resolvedPath));
+        SetWindowTextW(DialogCommandEdit, resolvedPath);
         SendMessageW(DialogCommandEdit, EM_SETSEL, (WPARAM)0, (LPARAM)-1);
     }
 }
